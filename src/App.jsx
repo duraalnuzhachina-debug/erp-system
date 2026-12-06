@@ -26,6 +26,7 @@ import DataTable from './components/DataTable';
 import FilterChips from './components/FilterChips';
 import EmptyState from './components/EmptyState';
 import { auth, db, firebaseConfigError, firebaseReady } from './firebase';
+import { softDeleteRecord, restoreRecord } from './services/recordLifecycle';
 import translations from './utils/translations';
 import { playUiSound, speakSaveSuccess } from './utils/audioUtils';
 import {
@@ -203,7 +204,10 @@ function App() {
 
   // Firestore Data
   const [purchases, setPurchases] = useState([]);
+  const [deletedPurchases, setDeletedPurchases] = useState([]);
+  const [userRole, setUserRole] = useState('none');
   const [items, setItems] = useState([]);
+  const [deletedMasterRecords, setDeletedMasterRecords] = useState({ items: [], vendors: [], branches: [] });
   const [branches, setBranches] = useState([]);
   const [vendors, setVendors] = useState([]);
   const [isSeedingDemo, setIsSeedingDemo] = useState(false);
@@ -328,6 +332,19 @@ function App() {
       }
 
       setUser(usr);
+      if (!usr) {
+        setUserRole('none');
+      } else {
+        try {
+          const tokenResult = await usr.getIdTokenResult();
+          const claimedRole = tokenResult.claims.role;
+          setUserRole(['admin', 'data_entry', 'viewer'].includes(claimedRole)
+            ? claimedRole
+            : (String(usr.email || '').toLowerCase() === 'mrmot4333@gmail.com' ? 'admin' : 'none'));
+        } catch {
+          setUserRole('none');
+        }
+      }
       setLoading(false);
     });
     return () => unsubscribe();
@@ -381,23 +398,30 @@ function App() {
         const normalized = s.docs
           .map(d => ({ ...d.data(), id: d.id }))
           .sort((a, b) => getRecordTimestamp(a) - getRecordTimestamp(b));
-        setPurchases(normalized);
+        setPurchases(normalized.filter((record) => record.isDeleted !== true));
+        setDeletedPurchases(normalized.filter((record) => record.isDeleted === true));
         setSyncState(prev => ({ ...prev, purchases: true }));
         setNotification(null); // Clear error when successful
       }, (err) => onRealtimeError('purchases', err));
 
       const unI = onSnapshot(collection(db, 'items'), (s) => {
-        setItems(s.docs.map(d => ({ ...d.data(), id: d.id })));
+        const records = s.docs.map(d => ({ ...d.data(), id: d.id }));
+        setItems(records.filter((record) => record.isDeleted !== true));
+        setDeletedMasterRecords((prev) => ({ ...prev, items: records.filter((record) => record.isDeleted === true) }));
         setSyncState(prev => ({ ...prev, items: true }));
       }, (err) => onRealtimeError('items', err));
 
       const unB = onSnapshot(collection(db, 'branches'), (s) => {
-        setBranches(s.docs.map(d => ({ ...d.data(), id: d.id })));
+        const records = s.docs.map(d => ({ ...d.data(), id: d.id }));
+        setBranches(records.filter((record) => record.isDeleted !== true));
+        setDeletedMasterRecords((prev) => ({ ...prev, branches: records.filter((record) => record.isDeleted === true) }));
         setSyncState(prev => ({ ...prev, branches: true }));
       }, (err) => onRealtimeError('branches', err));
 
       const unV = onSnapshot(collection(db, 'vendors'), (s) => {
-        setVendors(s.docs.map(d => ({ ...d.data(), id: d.id })));
+        const records = s.docs.map(d => ({ ...d.data(), id: d.id }));
+        setVendors(records.filter((record) => record.isDeleted !== true));
+        setDeletedMasterRecords((prev) => ({ ...prev, vendors: records.filter((record) => record.isDeleted === true) }));
         setSyncState(prev => ({ ...prev, vendors: true }));
       }, (err) => onRealtimeError('vendors', err));
 
@@ -860,9 +884,9 @@ function App() {
     { key: 'analytics', icon: <BarChart3 size={16}/>, label: t('analytics') },
   ];
   const desktopOperationsNav = [
-    { key: 'entry', icon: <PlusCircle size={16}/>, label: t('entry') },
+    ...(userRole === 'admin' || userRole === 'data_entry' ? [{ key: 'entry', icon: <PlusCircle size={16}/>, label: t('entry') }] : []),
     { key: 'database', icon: <Database size={16}/>, label: t('database') },
-    { key: 'master', icon: <Settings size={16}/>, label: t('master_data') },
+    ...(userRole === 'admin' ? [{ key: 'master', icon: <Settings size={16}/>, label: t('master_data') }] : []),
   ];
   const currentViewLabel = t(viewTitleKey[currentView] || currentView);
   const headerSubtitle = lang === 'ar' ? 'منصة المشتريات والتحليل' : 'Procurement & analytics workspace';
@@ -873,15 +897,19 @@ function App() {
       case 'analytics':
         return <AnalyticsView purchases={deferredPurchases} enrichedPurchases={enrichedPurchases} isActive t={t} lang={lang} settings={engineSettings} timeFilter={sharedTimeFilter} setTimeFilter={setSharedTimeFilter} customFrom={sharedCustomFrom} setCustomFrom={setSharedCustomFrom} customTo={sharedCustomTo} setCustomTo={setSharedCustomTo} />;
       case 'entry':
-        return <EntryFormView purchases={purchases} items={items} branches={branches} vendors={vendors} showMsg={showMsg} t={t} lang={lang} settings={engineSettings} />;
+        return userRole === 'admin' || userRole === 'data_entry'
+          ? <EntryFormView purchases={purchases} items={items} branches={branches} vendors={vendors} showMsg={showMsg} t={t} lang={lang} settings={engineSettings} />
+          : null;
       case 'database':
-        return <DatabaseView purchases={deferredPurchases} enrichedPurchases={enrichedPurchases} isActive showMsg={showMsg} t={t} lang={lang} settings={engineSettings} onQuickAdd={() => setCurrentView('entry')} />;
+        return <DatabaseView purchases={deferredPurchases} deletedPurchases={deletedPurchases} enrichedPurchases={enrichedPurchases} userRole={userRole} isActive showMsg={showMsg} t={t} lang={lang} settings={engineSettings} onQuickAdd={() => setCurrentView('entry')} />;
       case 'master':
-        return <MasterDataView items={items} branches={branches} vendors={vendors} showMsg={showMsg} t={t} lang={lang} engineSettings={engineSettings} setEngineSettings={(s) => { setEngineSettings(s); try { localStorage.setItem('engine_settings', JSON.stringify(s)); } catch (err) { console.warn('Failed to save engine settings:', err.message); } }} />;
+        return userRole === 'admin'
+          ? <MasterDataView items={items} branches={branches} vendors={vendors} deletedRecords={deletedMasterRecords} userRole={userRole} showMsg={showMsg} t={t} lang={lang} engineSettings={engineSettings} setEngineSettings={(s) => { setEngineSettings(s); try { localStorage.setItem('engine_settings', JSON.stringify(s)); } catch (err) { console.warn('Failed to save engine settings:', err.message); } }} />
+          : null;
       default:
         return null;
     }
-  }, [currentView, deferredPurchases, enrichedPurchases, t, lang, engineSettings, sharedTimeFilter, sharedCustomFrom, sharedCustomTo, savedDashboardFilters, purchases, items, branches, vendors, showMsg]);
+  }, [currentView, deferredPurchases, enrichedPurchases, t, lang, engineSettings, sharedTimeFilter, sharedCustomFrom, sharedCustomTo, savedDashboardFilters, purchases, deletedPurchases, deletedMasterRecords, userRole, items, branches, vendors, showMsg]);
   const todayLabel = new Date().toLocaleDateString(lang === 'ar' ? 'ar-SA' : 'en-US', {
     year: 'numeric',
     month: 'short',
