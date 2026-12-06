@@ -1,6 +1,7 @@
 import React, { useState, useMemo, useCallback } from 'react';
 import { Zap, RotateCcw, Save, Search, PlusCircle, Trash2, X, User } from '../lucideIcons';
-import { addDoc, doc, updateDoc } from 'firebase/firestore';
+import { addDoc, collection, doc, updateDoc } from 'firebase/firestore';
+import { db } from '../firebase';
 import { DEFAULT_ENGINE_SETTINGS, getGradeStyle, getDecisionLabelByGrade } from '../utils/decisionEngine';
 
 function MasterDataView({ items, branches, vendors, deletedRecords = {}, auditLogs = [], userRole = 'none', showMsg, t, lang, engineSettings, setEngineSettings, softDeleteRecord, restoreRecord, provisionUserRole }) {
