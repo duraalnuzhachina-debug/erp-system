@@ -6,8 +6,7 @@ service cloud.firestore {
     }
 
     // Temporary compatibility for the existing administrator.
-    // Remove this email fallback after the administrator receives the
-    // custom claim { role: "admin" } and the migration is verified.
+    // Remove after the administrator custom claim is provisioned and verified.
     function isLegacyAdmin() {
       return signedIn()
         && request.auth.token.email == 'mrmot4333@gmail.com';
@@ -65,31 +64,61 @@ service cloud.firestore {
         && (!('initialPrice' in data) || (data.initialPrice is number && data.initialPrice >= 0));
     }
 
+    function clientCannotChangeLifecycleFields() {
+      return request.resource.data.diff(resource.data).affectedKeys().hasNone([
+        'isDeleted', 'deletedAt', 'deletedBy', 'restoredAt', 'restoredBy'
+      ]);
+    }
+
     match /purchases/{purchaseId} {
       allow read: if canRead();
-      allow create, update: if canWritePurchases()
-        && validPurchase(request.resource.data);
-      // Hard deletion remains administrator-only during this migration.
-      // The application soft-delete workflow will replace this in a follow-up.
-      allow delete: if isAdmin();
+      allow create: if canWritePurchases()
+        && validPurchase(request.resource.data)
+        && !('isDeleted' in request.resource.data);
+      allow update: if canWritePurchases()
+        && validPurchase(request.resource.data)
+        && clientCannotChangeLifecycleFields();
+      // Lifecycle changes are performed by trusted callable functions only.
+      allow delete: if false;
     }
 
     match /items/{itemId} {
       allow read: if canRead();
-      allow create, update: if isAdmin() && validMasterRecord(request.resource.data);
-      allow delete: if isAdmin();
+      allow create: if isAdmin()
+        && validMasterRecord(request.resource.data)
+        && !('isDeleted' in request.resource.data);
+      allow update: if isAdmin()
+        && validMasterRecord(request.resource.data)
+        && clientCannotChangeLifecycleFields();
+      allow delete: if false;
     }
 
     match /vendors/{vendorId} {
       allow read: if canRead();
-      allow create, update: if isAdmin() && validMasterRecord(request.resource.data);
-      allow delete: if isAdmin();
+      allow create: if isAdmin()
+        && validMasterRecord(request.resource.data)
+        && !('isDeleted' in request.resource.data);
+      allow update: if isAdmin()
+        && validMasterRecord(request.resource.data)
+        && clientCannotChangeLifecycleFields();
+      allow delete: if false;
     }
 
     match /branches/{branchId} {
       allow read: if canRead();
-      allow create, update: if isAdmin() && validMasterRecord(request.resource.data);
-      allow delete: if isAdmin();
+      allow create: if isAdmin()
+        && validMasterRecord(request.resource.data)
+        && !('isDeleted' in request.resource.data);
+      allow update: if isAdmin()
+        && validMasterRecord(request.resource.data)
+        && clientCannotChangeLifecycleFields();
+      allow delete: if false;
+    }
+
+    // Audit records are append-only from trusted Admin SDK callables.
+    match /auditLogs/{auditId} {
+      allow read: if isAdmin();
+      allow create, update, delete: if false;
     }
 
     // All unspecified collections and documents are denied by default.
