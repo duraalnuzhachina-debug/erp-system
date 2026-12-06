@@ -11,3 +11,6 @@ export const softDeleteRecord = (collectionName, recordId) =>
 
 export const restoreRecord = (collectionName, recordId) =>
   invoke('restoreRecord', { collectionName, recordId });
+
+export const setUserRole = (userId, role) =>
+  invoke('setUserRole', { userId, role });
