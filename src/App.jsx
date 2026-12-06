@@ -26,7 +26,7 @@ import DataTable from './components/DataTable';
 import FilterChips from './components/FilterChips';
 import EmptyState from './components/EmptyState';
 import { auth, db, firebaseConfigError, firebaseReady } from './firebase';
-import { softDeleteRecord, restoreRecord } from './services/recordLifecycle';
+import { softDeleteRecord, restoreRecord, setUserRole as provisionUserRole } from './services/recordLifecycle';
 import translations from './utils/translations';
 import { playUiSound, speakSaveSuccess } from './utils/audioUtils';
 import {
@@ -4630,6 +4630,9 @@ function MasterDataView({ items, branches, vendors, deletedRecords = {}, auditLo
   const [editingName, setEditingName] = useState('');
   const [editingPrice, setEditingPrice] = useState('');
   const [restoringRecordId, setRestoringRecordId] = useState(null);
+  const [targetUserId, setTargetUserId] = useState('');
+  const [targetUserRole, setTargetUserRole] = useState('data_entry');
+  const [isSavingRole, setIsSavingRole] = useState(false);
 
   const nextItemCode = useMemo(() => {
     const codes = items.map(x => parseInt(x.code, 10)).filter(n => !isNaN(n));
@@ -4773,6 +4776,21 @@ function MasterDataView({ items, branches, vendors, deletedRecords = {}, auditLo
     }
   };
 
+  const handleProvisionRole = async () => {
+    const userId = targetUserId.trim();
+    if (userRole !== 'admin' || !userId || isSavingRole) return;
+    setIsSavingRole(true);
+    try {
+      await provisionUserRole(userId, targetUserRole);
+      showMsg(ar ? 'تم تحديث صلاحية المستخدم' : 'User role updated', 'success', ar ? 'يجب على المستخدم تحديث جلسة الدخول لتطبيق الصلاحية الجديدة.' : 'The user must refresh their sign-in session for the new role to take effect.');
+      setTargetUserId('');
+    } catch (error) {
+      showMsg(ar ? 'تعذر تحديث الصلاحية' : 'Could not update user role', 'error', error?.message || '');
+    } finally {
+      setIsSavingRole(false);
+    }
+  };
+
   const handleRestoreMasterRecord = async (record) => {
     if (userRole !== 'admin' || !record?.id || restoringRecordId) return;
     setRestoringRecordId(record.id);
@@ -4793,6 +4811,7 @@ function MasterDataView({ items, branches, vendors, deletedRecords = {}, auditLo
           { key: 'items', label: ar ? 'الأصناف' : 'Items' },
           { key: 'vendors', label: ar ? 'الموردين' : 'Vendors' },
           { key: 'branches', label: ar ? 'الفروع' : 'Branches' },
+          { key: 'users', label: ar ? 'الصلاحيات' : 'User roles' },
           { key: 'audit', label: ar ? 'سجل التدقيق' : 'Audit log' },
           { key: 'engine', label: ar ? 'إعدادات التقييم' : 'Engine Settings' },
         ].map((tabItem) => (
@@ -4805,7 +4824,24 @@ function MasterDataView({ items, branches, vendors, deletedRecords = {}, auditLo
           </button>
         ))}
       </div>
-      {tab === 'audit' ? (
+      {tab === 'users' ? (
+        <section className="max-w-2xl space-y-4 p-4 phone:p-6 tablet:p-8">
+          <div>
+            <h3 className="text-lg font-black text-slate-900">{ar ? 'إدارة صلاحيات المستخدمين' : 'Manage user roles'}</h3>
+            <p className="mt-1 text-xs text-slate-500">{ar ? 'أدخل Firebase Auth UID للمستخدم. لا تستخدم البريد أو اسم العرض كمعرّف. يتم تسجيل كل تغيير في سجل التدقيق.' : 'Enter the user Firebase Auth UID. Do not use email or display name as the identifier. Every role change is recorded in the audit log.'}</p>
+          </div>
+          <input value={targetUserId} onChange={(event) => setTargetUserId(event.target.value)} placeholder="Firebase Auth UID" className="input-field w-full" autoComplete="off" />
+          <select value={targetUserRole} onChange={(event) => setTargetUserRole(event.target.value)} className="input-field w-full">
+            <option value="admin">{ar ? 'مدير — كل الصلاحيات' : 'Admin — full access'}</option>
+            <option value="data_entry">{ar ? 'مدخل بيانات — المشتريات' : 'Data entry — purchases'}</option>
+            <option value="viewer">{ar ? 'مشاهد — قراءة فقط' : 'Viewer — read only'}</option>
+          </select>
+          <button type="button" onClick={handleProvisionRole} disabled={!targetUserId.trim() || isSavingRole} className="btn-surface rounded-xl bg-blue-600 px-5 py-3 text-sm font-bold text-white disabled:opacity-50">
+            {isSavingRole ? (ar ? 'جارٍ تحديث الصلاحية...' : 'Updating role...') : (ar ? 'حفظ الصلاحية' : 'Save role')}
+          </button>
+          <p className="text-xs leading-6 text-amber-700">{ar ? 'تنبيه: منح صلاحية المدير يسمح بالوصول الكامل وتعديل البيانات واستعادتها وإدارة الصلاحيات.' : 'Warning: Admin access permits full data access, modification, restoration, and role management.'}</p>
+        </section>
+      ) : tab === 'audit' ? (
         <section className="space-y-3 p-4 phone:p-6 tablet:p-8">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div>
