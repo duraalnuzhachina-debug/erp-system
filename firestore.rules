@@ -35,7 +35,7 @@ service cloud.firestore {
     function validOptionalPurchaseFields(data) {
       return (!('total' in data) || (data.total is number && data.total >= 0))
         && (!('diff' in data) || data.diff == null || data.diff is number)
-        && (!('score' in data) || data.score == null || (data.score is number && data.score >= 0 && data.score <= 100))
+        && (!('score' in data) || data.score == null || data.score is number)
         && (!('timestamp' in data) || data.timestamp is number)
         && (!('grade' in data) || data.grade == null || data.grade in ['A', 'B', 'C', 'D'])
         && (!('status' in data) || data.status == null || data.status in ['A', 'B', 'C', 'D']);
