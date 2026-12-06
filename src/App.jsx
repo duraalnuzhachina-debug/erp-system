@@ -4598,7 +4598,7 @@ function AnalyticsView({ purchases, enrichedPurchases, isActive = true, t, lang,
 // ==========================================
 // MASTER DATA VIEW
 // ==========================================
-function MasterDataView({ items, branches, vendors, showMsg, t, lang, engineSettings, setEngineSettings }) {
+function MasterDataView({ items, branches, vendors, deletedRecords = {}, userRole = 'none', showMsg, t, lang, engineSettings, setEngineSettings }) {
   const ar = lang === 'ar';
   const [tab, setTab] = useState('items');
   const [name, setName] = useState('');
@@ -4608,6 +4608,7 @@ function MasterDataView({ items, branches, vendors, showMsg, t, lang, engineSett
   const [editingId, setEditingId] = useState(null);
   const [editingName, setEditingName] = useState('');
   const [editingPrice, setEditingPrice] = useState('');
+  const [restoringRecordId, setRestoringRecordId] = useState(null);
 
   const nextItemCode = useMemo(() => {
     const codes = items.map(x => parseInt(x.code, 10)).filter(n => !isNaN(n));
@@ -4616,6 +4617,7 @@ function MasterDataView({ items, branches, vendors, showMsg, t, lang, engineSett
   }, [items]);
 
   const activeRecords = tab === 'items' ? items : tab === 'vendors' ? vendors : branches;
+  const deletedActiveRecords = tab === 'engine' ? [] : (deletedRecords[tab] || []);
   const filteredActiveRecords = useMemo(() => {
     const q = String(searchTerm || '').trim().toLowerCase();
     if (!q) return activeRecords;
@@ -4737,27 +4739,29 @@ function MasterDataView({ items, branches, vendors, showMsg, t, lang, engineSett
 
   const handleDeleteRecord = async (record) => {
     const label = record?.name || record?.code || (ar ? 'هذا السجل' : 'this record');
-    const confirmed = confirm(
-      ar
-        ? `هل أنت متأكد من حذف ${label}؟`
-        : `Are you sure you want to delete ${label}?`
-    );
-    if (!confirmed) return;
+    if (userRole !== 'admin' || !confirm(ar
+      ? `سيتم نقل ${label} إلى سلة المحذوفات مع تسجيل العملية. هل تريد المتابعة؟`
+      : `${label} will be moved to the recycle bin and audited. Continue?`)) return;
 
     try {
-      await deleteDoc(doc(db, tab, record.id));
+      await softDeleteRecord(tab, record.id);
       if (editingId === record.id) cancelEditing();
-      showMsg(
-        ar ? '✓ تم الحذف' : '✓ Deleted',
-        'success',
-        ar ? `تم حذف ${label}` : `${label} deleted successfully`
-      );
-    } catch {
-      showMsg(
-        ar ? '❌ فشل الحذف' : '❌ Delete Failed',
-        'error',
-        ar ? 'تعذر حذف السجل من قاعدة البيانات' : 'Could not delete the record from database'
-      );
+      showMsg(ar ? 'تم نقل السجل إلى سلة المحذوفات' : 'Record moved to recycle bin', 'success');
+    } catch (error) {
+      showMsg(ar ? 'تعذر حذف السجل بأمان' : 'Could not safely delete record', 'error', error?.message || '');
+    }
+  };
+
+  const handleRestoreMasterRecord = async (record) => {
+    if (userRole !== 'admin' || !record?.id || restoringRecordId) return;
+    setRestoringRecordId(record.id);
+    try {
+      await restoreRecord(tab, record.id);
+      showMsg(ar ? 'تمت استعادة السجل' : 'Record restored', 'success');
+    } catch (error) {
+      showMsg(ar ? 'تعذرت استعادة السجل' : 'Could not restore record', 'error', error?.message || '');
+    } finally {
+      setRestoringRecordId(null);
     }
   };
 
@@ -4946,6 +4950,22 @@ function MasterDataView({ items, branches, vendors, showMsg, t, lang, engineSett
             )}
             <button onClick={handleAdd} className="btn-surface w-full tablet:w-auto px-6 tablet:px-10 py-4 bg-blue-600 text-white rounded-2xl font-black shadow-xl hover:bg-blue-700 transition-all flex items-center justify-center gap-3 shrink-0 active:scale-95"><PlusCircle size={22}/> Add</button>
           </div>
+          {deletedActiveRecords.length > 0 && userRole === 'admin' && (
+            <section className="mb-6 rounded-2xl border border-amber-200 bg-amber-50/60 p-4 space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <h3 className="font-black text-slate-800">{ar ? 'سلة المحذوفات' : 'Recycle bin'}</h3>
+                <span className="text-xs text-slate-500">{deletedActiveRecords.length}</span>
+              </div>
+              {deletedActiveRecords.map((record) => (
+                <div key={record.id} className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-100 bg-white p-3">
+                  <span className="font-bold text-slate-700">{record.name || record.code}</span>
+                  <button type="button" disabled={restoringRecordId === record.id} onClick={() => handleRestoreMasterRecord(record)} className="btn-surface rounded-lg border border-blue-200 bg-blue-50 px-3 py-2 text-xs font-bold text-blue-700 disabled:opacity-50">
+                    {restoringRecordId === record.id ? (ar ? 'جارٍ الاستعادة...' : 'Restoring...') : (ar ? 'استعادة' : 'Restore')}
+                  </button>
+                </div>
+              ))}
+            </section>
+          )}
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
             {filteredActiveRecords.map(x => {
               const isEditing = editingId === x.id;
