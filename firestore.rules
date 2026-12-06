@@ -64,6 +64,10 @@ service cloud.firestore {
         && (!('initialPrice' in data) || (data.initialPrice is number && data.initialPrice >= 0));
     }
 
+    function recordIsActive() {
+      return !('isDeleted' in resource.data) || resource.data.isDeleted != true;
+    }
+
     function clientCannotChangeLifecycleFields() {
       return !request.resource.data.diff(resource.data).affectedKeys().hasAny([
         'isDeleted', 'deletedAt', 'deletedBy', 'restoredAt', 'restoredBy'
@@ -77,6 +81,7 @@ service cloud.firestore {
         && !request.resource.data.keys().hasAny(['isDeleted', 'deletedAt', 'deletedBy', 'restoredAt', 'restoredBy']);
       allow update: if canWritePurchases()
         && validPurchase(request.resource.data)
+        && recordIsActive()
         && clientCannotChangeLifecycleFields();
       // Lifecycle changes are performed by trusted callable functions only.
       allow delete: if false;
@@ -86,9 +91,10 @@ service cloud.firestore {
       allow read: if canRead();
       allow create: if isAdmin()
         && validMasterRecord(request.resource.data)
-        && !('isDeleted' in request.resource.data);
+        && !request.resource.data.keys().hasAny(['isDeleted', 'deletedAt', 'deletedBy', 'restoredAt', 'restoredBy']);
       allow update: if isAdmin()
         && validMasterRecord(request.resource.data)
+        && recordIsActive()
         && clientCannotChangeLifecycleFields();
       allow delete: if false;
     }
