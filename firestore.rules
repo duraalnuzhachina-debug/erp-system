@@ -74,7 +74,7 @@ service cloud.firestore {
       allow read: if canRead();
       allow create: if canWritePurchases()
         && validPurchase(request.resource.data)
-        && !('isDeleted' in request.resource.data);
+        && !request.resource.data.keys().hasAny(['isDeleted', 'deletedAt', 'deletedBy', 'restoredAt', 'restoredBy']);
       allow update: if canWritePurchases()
         && validPurchase(request.resource.data)
         && clientCannotChangeLifecycleFields();
