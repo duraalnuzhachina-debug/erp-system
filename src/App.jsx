@@ -3499,7 +3499,7 @@ function DatabaseView({ purchases, deletedPurchases = [], enrichedPurchases, use
               title={t('no_results_for_filters')}
               message={t('broaden_search_hint')}
               action={{ label: t('reset_filters'), onClick: clearFilters }}
-              secondaryAction={{ label: t('add_purchase'), onClick: onQuickAdd }}
+              secondaryAction={canWrite ? { label: t('add_purchase'), onClick: onQuickAdd } : undefined}
             />
           )}
         </div>
