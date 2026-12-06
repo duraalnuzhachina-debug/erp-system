@@ -452,6 +452,10 @@ function App() {
   }, [lang, showMsg]);
 
   const seedDemoData = useCallback(async ({ replaceExisting = true, silent = false } = {}) => {
+    if (userRole !== 'admin') {
+      if (!silent) showMsg(lang === 'ar' ? 'هذه العملية متاحة للمدير فقط' : 'Only administrators can load demo data', 'error');
+      return;
+    }
     if (!db) {
       if (!silent) {
         showMsg(translations[lang]?.firebase_incomplete || 'Firebase configuration is incomplete', 'error');
@@ -723,10 +727,10 @@ function App() {
     } finally {
       setIsSeedingDemo(false);
     }
-  }, [isSeedingDemo, ar, engineSettings, showMsg, lang]);
+  }, [isSeedingDemo, ar, engineSettings, showMsg, lang, userRole]);
 
   useEffect(() => {
-    if (!user || isSeedingDemo || autoSeedTriggeredRef.current) return;
+    if (!user || userRole !== 'admin' || isSeedingDemo || autoSeedTriggeredRef.current) return;
     const syncReady = syncState.purchases && syncState.items && syncState.branches && syncState.vendors;
     if (!syncReady) return;
 
@@ -735,7 +739,7 @@ function App() {
 
     autoSeedTriggeredRef.current = true;
     seedDemoData({ replaceExisting: false, silent: false });
-  }, [user, isSeedingDemo, syncState, purchases.length, items.length, branches.length, vendors.length, seedDemoData]);
+  }, [user, userRole, isSeedingDemo, syncState, purchases.length, items.length, branches.length, vendors.length, seedDemoData]);
 
   const globalAlerts = useMemo(() => {
     // SPEC I: Alert system with decision-oriented messages
@@ -1139,14 +1143,14 @@ function App() {
              </div>
            </div>
            <div className="md:hidden flex items-center gap-1">
-              <button
+              {userRole === 'admin' && <button
                 onClick={() => seedDemoData({ replaceExisting: true, silent: false })}
                 disabled={isSeedingDemo}
                 className="btn-surface p-1.5 text-emerald-700 bg-emerald-50 border border-emerald-200 rounded-lg shadow-sm disabled:opacity-60"
                 title={t('load_demo_data')}
               >
                 <Database size={15}/>
-              </button>
+              </button>}
               <button onClick={()=>setLang(lang==='ar'?'en':'ar')} className="btn-surface p-1.5 text-blue-600 bg-blue-50 border border-blue-100 rounded-lg shadow-sm"><Languages size={15}/></button>
               <button
                 onClick={handleLogout}
@@ -1160,7 +1164,7 @@ function App() {
               <div className="px-3 py-2 rounded-xl border border-slate-200 bg-slate-50/90 text-[12px] font-semibold text-slate-600 flex items-center gap-2">
                 <Activity size={15} className="text-slate-500"/> {lang === 'ar' ? 'بيئة تشغيل مباشرة' : 'Live workspace'}
               </div>
-              <button
+              {userRole === 'admin' && <button
                 onClick={() => seedDemoData({ replaceExisting: true, silent: false })}
                 disabled={isSeedingDemo}
                 className="px-3.5 py-2 rounded-xl border border-emerald-200 bg-emerald-50 text-emerald-700 font-semibold text-sm hover:bg-emerald-100 transition-colors disabled:opacity-60"
@@ -1168,7 +1172,7 @@ function App() {
                 {isSeedingDemo
                   ? t('loading')
                   : t('load_demo_data')}
-              </button>
+              </button>}
            </div>
         </header>
 
@@ -1825,10 +1829,12 @@ function DashboardView({ purchases, enrichedPurchases, isActive = true, t, lang,
   }, [supplierRecommendations]);
 
   const supplierDataQuality = useMemo(() => {
-    if (!supplierRecommendations.length) return { records: 0, vendors: 0 };
-    const records = supplierRecommendations.reduce((sum, s) => sum + (Number(s.sampleCount) || 0), 0);
-    return { records, vendors: supplierRecommendations.length };
-  }, [supplierRecommendations]);
+    const comparableRows = filteredOps.filter((purchase) =>
+      Boolean(String(purchase?.vendor || '').trim()) && cleanPriceValue(purchase?.price) !== null
+    );
+    const vendors = new Set(comparableRows.map((purchase) => String(purchase.vendor).trim()));
+    return { records: comparableRows.length, vendors: vendors.size };
+  }, [filteredOps]);
 
   const supplierQuickSummaryText = useMemo(() => {
     if (!supplierRecommendations.length) return '';
