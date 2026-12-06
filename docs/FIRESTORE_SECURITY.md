@@ -14,7 +14,7 @@ The existing administrator email is retained as a temporary compatibility fallba
 
 ## Required custom claims
 
-Set claims from a trusted environment using the Firebase Admin SDK. Never let a browser client assign its own role. Example (run locally in a secured admin environment; do not commit service-account credentials):
+Provision roles through the administrator-only `setUserRole` callable after the first administrator has been granted the `admin` custom claim from a trusted Admin SDK environment. The callable accepts only `admin`, `data_entry`, or `viewer`, preserves other existing custom claims, and writes a role-change audit event. Never let a browser client assign its own role. Example (run locally in a secured admin environment; do not commit service-account credentials):
 
 ```js
 import { applicationDefault, initializeApp } from 'firebase-admin/app';
@@ -24,7 +24,7 @@ initializeApp({ credential: applicationDefault() });
 await getAuth().setCustomUserClaims('<FIREBASE_AUTH_UID>', { role: 'admin' });
 ```
 
-For other users, use `{ role: 'data_entry' }` or `{ role: 'viewer' }`. After setting claims, the user must refresh their ID token (sign out/in or force token refresh) before the new role is reflected in Firestore Rules.
+For the initial bootstrap, set the first administrator claim through the Admin SDK example above. Then use `setUserRole({ userId, role })` from an authenticated administrator workflow to provision subsequent accounts. After setting claims, the target user must refresh their ID token (sign out/in or force token refresh) before the new role is reflected in Firestore Rules.
 
 ## Rollout checklist
 
@@ -74,3 +74,6 @@ npm test
 ```
 
 The suite starts the Firestore Emulator and checks admin, data-entry, viewer, unassigned users, legacy-shaped purchase records, validation failures, lifecycle-field protection, and client audit-log write denial. Callable transaction behavior still needs an emulator integration test before production rollout.
+
+
+The administrator UI includes the latest 100 server audit events. The `auditLogs` collection is read-only to browser clients; lifecycle callables write events using the Admin SDK.
