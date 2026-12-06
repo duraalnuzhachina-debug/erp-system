@@ -493,8 +493,4 @@ function EntryFormView({ purchases, items, branches, vendors, showMsg, t, lang, 
   );
 }
 
-// ==========================================
-// 4. شاشة السجل التاريخي (Database)
-// ==========================================
-
 export default EntryFormView;
