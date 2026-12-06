@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useMemo, useCallback, useRef, useDeferredValue } from 'react';
 import { motion } from 'framer-motion';
 import { 
-  collection, onSnapshot, addDoc, deleteDoc, doc, getDocs, updateDoc, query, orderBy, limit 
+  collection, onSnapshot, addDoc, doc, getDocs, updateDoc, query, orderBy, limit 
 } from 'firebase/firestore';
 import { 
   signInWithEmailAndPassword, onAuthStateChanged, signOut,
