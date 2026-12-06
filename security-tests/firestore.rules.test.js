@@ -1,5 +1,4 @@
 import { readFileSync } from 'node:fs';
-import { fileURLToPath } from 'node:url';
 import { beforeAll, afterAll, beforeEach, describe, expect, it } from 'vitest';
 import {
   initializeTestEnvironment,
@@ -120,6 +119,33 @@ describe('Purchase validation and lifecycle protection', () => {
     await assertFails(updateDoc(doc(adminDb, 'purchases', 'purchase-1'), { isDeleted: true }));
     await assertFails(updateDoc(doc(entryDb, 'purchases', 'purchase-1'), { deletedBy: 'forged-user' }));
     await assertFails(deleteDoc(doc(adminDb, 'purchases', 'purchase-1')));
+  });
+
+
+  it('rejects client-supplied deletion metadata even from an administrator', async () => {
+    const db = testEnv.authenticatedContext('admin-1', { role: 'admin' }).firestore();
+    await assertFails(setDoc(doc(db, 'purchases', 'forged-delete'), {
+      ...validPurchase,
+      isDeleted: true,
+      deletedBy: 'admin-1',
+    }));
+    await assertFails(setDoc(doc(db, 'items', 'forged-delete'), {
+      name: 'Forged item',
+      isDeleted: true,
+    }));
+  });
+
+  it('allows only administrators to read server audit events', async () => {
+    await testEnv.withSecurityRulesDisabled(async (context) => {
+      await setDoc(doc(context.firestore(), 'auditLogs', 'server-event'), {
+        action: 'soft_delete',
+        actorUid: 'admin-1',
+      });
+    });
+    const adminDb = testEnv.authenticatedContext('admin-1', { role: 'admin' }).firestore();
+    const viewerDb = testEnv.authenticatedContext('viewer-1', { role: 'viewer' }).firestore();
+    await assertSucceeds(getDoc(doc(adminDb, 'auditLogs', 'server-event')));
+    await assertFails(getDoc(doc(viewerDb, 'auditLogs', 'server-event')));
   });
 
   it('makes audit logs read-only to clients, including administrators', async () => {
