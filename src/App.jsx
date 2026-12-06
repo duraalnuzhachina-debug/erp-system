@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useMemo, useCallback, useRef, useDeferredValue } from 'react';
 import { motion } from 'framer-motion';
 import { 
-  collection, onSnapshot, addDoc, deleteDoc, doc, getDocs, updateDoc 
+  collection, onSnapshot, addDoc, doc, getDocs, updateDoc, query, orderBy, limit 
 } from 'firebase/firestore';
 import { 
   signInWithEmailAndPassword, onAuthStateChanged, signOut,
@@ -26,6 +26,10 @@ import DataTable from './components/DataTable';
 import FilterChips from './components/FilterChips';
 import EmptyState from './components/EmptyState';
 import { auth, db, firebaseConfigError, firebaseReady } from './firebase';
+import { softDeleteRecord, restoreRecord, setUserRole as provisionUserRole } from './services/recordLifecycle';
+import DatabaseView from './components/DatabaseView';
+import MasterDataView from './components/MasterDataView';
+import EntryFormView from './components/EntryFormView';
 import translations from './utils/translations';
 import { playUiSound, speakSaveSuccess } from './utils/audioUtils';
 import {
@@ -47,7 +51,6 @@ const MotionRef = motion;
 const COMPANY_LOGO = '/brand-logo.png';
 const EMPTY_LIST = Object.freeze([]);
 const DASHBOARD_FILTERS_KEY = 'dashboard_filters_v1';
-const PURCHASES_DELETE_BACKUP_KEY = 'purchases_delete_backup_v1';
 const DESKTOP_SIDEBAR_COLLAPSED_KEY = 'desktop_sidebar_collapsed_v1';
 const isMediumDesktopWidth = (width) => width >= 1024 && width < 1366;
 const allowedEmails = new Set(
@@ -78,18 +81,6 @@ const readDashboardFilters = () => {
     if (!raw) return null;
     const parsed = JSON.parse(raw);
     return parsed && typeof parsed === 'object' ? parsed : null;
-  } catch {
-    return null;
-  }
-};
-
-const readPurchasesDeleteBackup = () => {
-  try {
-    const raw = localStorage.getItem(PURCHASES_DELETE_BACKUP_KEY);
-    if (!raw) return null;
-    const parsed = JSON.parse(raw);
-    if (!parsed || typeof parsed !== 'object' || !Array.isArray(parsed.records) || !parsed.records.length) return null;
-    return parsed;
   } catch {
     return null;
   }
@@ -203,7 +194,11 @@ function App() {
 
   // Firestore Data
   const [purchases, setPurchases] = useState([]);
+  const [deletedPurchases, setDeletedPurchases] = useState([]);
+  const [auditLogs, setAuditLogs] = useState([]);
+  const [userRole, setUserRole] = useState('none');
   const [items, setItems] = useState([]);
+  const [deletedMasterRecords, setDeletedMasterRecords] = useState({ items: [], vendors: [], branches: [] });
   const [branches, setBranches] = useState([]);
   const [vendors, setVendors] = useState([]);
   const [isSeedingDemo, setIsSeedingDemo] = useState(false);
@@ -328,6 +323,19 @@ function App() {
       }
 
       setUser(usr);
+      if (!usr) {
+        setUserRole('none');
+      } else {
+        try {
+          const tokenResult = await usr.getIdTokenResult();
+          const claimedRole = tokenResult.claims.role;
+          setUserRole(['admin', 'data_entry', 'viewer'].includes(claimedRole)
+            ? claimedRole
+            : (String(usr.email || '').toLowerCase() === 'mrmot4333@gmail.com' ? 'admin' : 'none'));
+        } catch {
+          setUserRole('none');
+        }
+      }
       setLoading(false);
     });
     return () => unsubscribe();
@@ -381,31 +389,49 @@ function App() {
         const normalized = s.docs
           .map(d => ({ ...d.data(), id: d.id }))
           .sort((a, b) => getRecordTimestamp(a) - getRecordTimestamp(b));
-        setPurchases(normalized);
+        setPurchases(normalized.filter((record) => record.isDeleted !== true));
+        setDeletedPurchases(normalized.filter((record) => record.isDeleted === true));
         setSyncState(prev => ({ ...prev, purchases: true }));
         setNotification(null); // Clear error when successful
       }, (err) => onRealtimeError('purchases', err));
 
       const unI = onSnapshot(collection(db, 'items'), (s) => {
-        setItems(s.docs.map(d => ({ ...d.data(), id: d.id })));
+        const records = s.docs.map(d => ({ ...d.data(), id: d.id }));
+        setItems(records.filter((record) => record.isDeleted !== true));
+        setDeletedMasterRecords((prev) => ({ ...prev, items: records.filter((record) => record.isDeleted === true) }));
         setSyncState(prev => ({ ...prev, items: true }));
       }, (err) => onRealtimeError('items', err));
 
       const unB = onSnapshot(collection(db, 'branches'), (s) => {
-        setBranches(s.docs.map(d => ({ ...d.data(), id: d.id })));
+        const records = s.docs.map(d => ({ ...d.data(), id: d.id }));
+        setBranches(records.filter((record) => record.isDeleted !== true));
+        setDeletedMasterRecords((prev) => ({ ...prev, branches: records.filter((record) => record.isDeleted === true) }));
         setSyncState(prev => ({ ...prev, branches: true }));
       }, (err) => onRealtimeError('branches', err));
 
       const unV = onSnapshot(collection(db, 'vendors'), (s) => {
-        setVendors(s.docs.map(d => ({ ...d.data(), id: d.id })));
+        const records = s.docs.map(d => ({ ...d.data(), id: d.id }));
+        setVendors(records.filter((record) => record.isDeleted !== true));
+        setDeletedMasterRecords((prev) => ({ ...prev, vendors: records.filter((record) => record.isDeleted === true) }));
         setSyncState(prev => ({ ...prev, vendors: true }));
       }, (err) => onRealtimeError('vendors', err));
+
+      let unA = null;
+      if (userRole === 'admin') {
+        const auditQuery = query(collection(db, 'auditLogs'), orderBy('createdAt', 'desc'), limit(100));
+        unA = onSnapshot(auditQuery, (s) => {
+          setAuditLogs(s.docs.map((d) => ({ ...d.data(), id: d.id })));
+        }, (err) => onRealtimeError('auditLogs', err));
+      } else {
+        setAuditLogs([]);
+      }
 
       return () => {
         unP(); 
         unI(); 
         unB(); 
         unV();
+        if (unA) unA();
         retryTimers.forEach(timer => clearTimeout(timer));
         retryTimers = [];
       };
@@ -413,7 +439,7 @@ function App() {
 
     const unsubscribe = setupListeners();
     return unsubscribe;
-  }, [user, lang]);
+  }, [user, lang, userRole]);
 
   const showMsg = useCallback((message, type = 'success', details = null) => {
     const duration = type === 'error' ? 5000 : type === 'warning' ? 4000 : 3000;
@@ -441,6 +467,10 @@ function App() {
   }, [lang, showMsg]);
 
   const seedDemoData = useCallback(async ({ replaceExisting = true, silent = false } = {}) => {
+    if (userRole !== 'admin') {
+      if (!silent) showMsg(lang === 'ar' ? 'هذه العملية متاحة للمدير فقط' : 'Only administrators can load demo data', 'error');
+      return;
+    }
     if (!db) {
       if (!silent) {
         showMsg(translations[lang]?.firebase_incomplete || 'Firebase configuration is incomplete', 'error');
@@ -454,7 +484,10 @@ function App() {
       const clearCollection = async (name) => {
         const docsSnap = await getDocs(collection(db, name));
         if (!docsSnap.docs.length) return;
-        await Promise.all(docsSnap.docs.map((d) => deleteDoc(doc(db, name, d.id))));
+        const activeDocs = docsSnap.docs.filter((d) => d.data().isDeleted !== true);
+        for (let offset = 0; offset < activeDocs.length; offset += 10) {
+          await Promise.all(activeDocs.slice(offset, offset + 10).map((d) => softDeleteRecord(name, d.id)));
+        }
       };
 
       if (replaceExisting) {
@@ -712,10 +745,10 @@ function App() {
     } finally {
       setIsSeedingDemo(false);
     }
-  }, [isSeedingDemo, ar, engineSettings, showMsg, lang]);
+  }, [isSeedingDemo, ar, engineSettings, showMsg, lang, userRole]);
 
   useEffect(() => {
-    if (!user || isSeedingDemo || autoSeedTriggeredRef.current) return;
+    if (!user || userRole !== 'admin' || isSeedingDemo || autoSeedTriggeredRef.current) return;
     const syncReady = syncState.purchases && syncState.items && syncState.branches && syncState.vendors;
     if (!syncReady) return;
 
@@ -724,7 +757,7 @@ function App() {
 
     autoSeedTriggeredRef.current = true;
     seedDemoData({ replaceExisting: false, silent: false });
-  }, [user, isSeedingDemo, syncState, purchases.length, items.length, branches.length, vendors.length, seedDemoData]);
+  }, [user, userRole, isSeedingDemo, syncState, purchases.length, items.length, branches.length, vendors.length, seedDemoData]);
 
   const globalAlerts = useMemo(() => {
     // SPEC I: Alert system with decision-oriented messages
@@ -860,28 +893,32 @@ function App() {
     { key: 'analytics', icon: <BarChart3 size={16}/>, label: t('analytics') },
   ];
   const desktopOperationsNav = [
-    { key: 'entry', icon: <PlusCircle size={16}/>, label: t('entry') },
+    ...(userRole === 'admin' || userRole === 'data_entry' ? [{ key: 'entry', icon: <PlusCircle size={16}/>, label: t('entry') }] : []),
     { key: 'database', icon: <Database size={16}/>, label: t('database') },
-    { key: 'master', icon: <Settings size={16}/>, label: t('master_data') },
+    ...(userRole === 'admin' ? [{ key: 'master', icon: <Settings size={16}/>, label: t('master_data') }] : []),
   ];
   const currentViewLabel = t(viewTitleKey[currentView] || currentView);
   const headerSubtitle = lang === 'ar' ? 'منصة المشتريات والتحليل' : 'Procurement & analytics workspace';
   const activeViewContent = useMemo(() => {
     switch (currentView) {
       case 'dashboard':
-        return <DashboardView purchases={deferredPurchases} enrichedPurchases={enrichedPurchases} isActive t={t} lang={lang} settings={engineSettings} onQuickAdd={() => setCurrentView('entry')} timeFilter={sharedTimeFilter} setTimeFilter={setSharedTimeFilter} customFrom={sharedCustomFrom} setCustomFrom={setSharedCustomFrom} customTo={sharedCustomTo} setCustomTo={setSharedCustomTo} initialFilters={savedDashboardFilters} />;
+        return <DashboardView purchases={deferredPurchases} enrichedPurchases={enrichedPurchases} isActive t={t} lang={lang} settings={engineSettings} onQuickAdd={userRole === 'admin' || userRole === 'data_entry' ? () => setCurrentView('entry') : undefined} timeFilter={sharedTimeFilter} setTimeFilter={setSharedTimeFilter} customFrom={sharedCustomFrom} setCustomFrom={setSharedCustomFrom} customTo={sharedCustomTo} setCustomTo={setSharedCustomTo} initialFilters={savedDashboardFilters} />;
       case 'analytics':
         return <AnalyticsView purchases={deferredPurchases} enrichedPurchases={enrichedPurchases} isActive t={t} lang={lang} settings={engineSettings} timeFilter={sharedTimeFilter} setTimeFilter={setSharedTimeFilter} customFrom={sharedCustomFrom} setCustomFrom={setSharedCustomFrom} customTo={sharedCustomTo} setCustomTo={setSharedCustomTo} />;
       case 'entry':
-        return <EntryFormView purchases={purchases} items={items} branches={branches} vendors={vendors} showMsg={showMsg} t={t} lang={lang} settings={engineSettings} />;
+        return userRole === 'admin' || userRole === 'data_entry'
+          ? <EntryFormView purchases={purchases} items={items} branches={branches} vendors={vendors} showMsg={showMsg} t={t} lang={lang} settings={engineSettings} getRecordTimestamp={getRecordTimestamp} getLocalizedDecisionLabel={getLocalizedDecisionLabel} />
+          : null;
       case 'database':
-        return <DatabaseView purchases={deferredPurchases} enrichedPurchases={enrichedPurchases} isActive showMsg={showMsg} t={t} lang={lang} settings={engineSettings} onQuickAdd={() => setCurrentView('entry')} />;
+        return <DatabaseView purchases={deferredPurchases} deletedPurchases={deletedPurchases} enrichedPurchases={enrichedPurchases} userRole={userRole} isActive showMsg={showMsg} t={t} lang={lang} settings={engineSettings} onQuickAdd={userRole === 'admin' || userRole === 'data_entry' ? () => setCurrentView('entry') : undefined} getRecordTimestamp={getRecordTimestamp} normalizeSearchValue={normalizeSearchValue} getLocalizedDecisionLabel={getLocalizedDecisionLabel} softDeleteRecord={softDeleteRecord} restoreRecord={restoreRecord} />;
       case 'master':
-        return <MasterDataView items={items} branches={branches} vendors={vendors} showMsg={showMsg} t={t} lang={lang} engineSettings={engineSettings} setEngineSettings={(s) => { setEngineSettings(s); try { localStorage.setItem('engine_settings', JSON.stringify(s)); } catch (err) { console.warn('Failed to save engine settings:', err.message); } }} />;
+        return userRole === 'admin'
+          ? <MasterDataView items={items} branches={branches} vendors={vendors} deletedRecords={deletedMasterRecords} auditLogs={auditLogs} userRole={userRole} showMsg={showMsg} t={t} lang={lang} engineSettings={engineSettings} softDeleteRecord={softDeleteRecord} restoreRecord={restoreRecord} provisionUserRole={provisionUserRole} setEngineSettings={(s) => { setEngineSettings(s); try { localStorage.setItem('engine_settings', JSON.stringify(s)); } catch (err) { console.warn('Failed to save engine settings:', err.message); } }} />
+          : null;
       default:
         return null;
     }
-  }, [currentView, deferredPurchases, enrichedPurchases, t, lang, engineSettings, sharedTimeFilter, sharedCustomFrom, sharedCustomTo, savedDashboardFilters, purchases, items, branches, vendors, showMsg]);
+  }, [currentView, deferredPurchases, enrichedPurchases, t, lang, engineSettings, sharedTimeFilter, sharedCustomFrom, sharedCustomTo, savedDashboardFilters, purchases, deletedPurchases, deletedMasterRecords, auditLogs, userRole, items, branches, vendors, showMsg]);
   const todayLabel = new Date().toLocaleDateString(lang === 'ar' ? 'ar-SA' : 'en-US', {
     year: 'numeric',
     month: 'short',
@@ -1085,10 +1122,10 @@ function App() {
 
       {/* Bottom Nav (Mobile) */}
       <nav className="md:hidden fixed bottom-1 inset-x-0 z-50 pb-[calc(env(safe-area-inset-bottom,0px)+6px)] px-2">
-        <div className="grid grid-cols-5 items-end border border-slate-200 rounded-xl bg-white/95 backdrop-blur px-1.5 py-2 shadow-[0_2px_12px_rgba(15,23,42,0.12)]">
+        <div className={`grid ${userRole === 'admin' ? 'grid-cols-5' : userRole === 'data_entry' ? 'grid-cols-4' : 'grid-cols-3'} items-end border border-slate-200 rounded-xl bg-white/95 backdrop-blur px-1.5 py-2 shadow-[0_2px_12px_rgba(15,23,42,0.12)]`}>
           <MobileTab active={currentView==='dashboard'} onClick={()=>setCurrentView('dashboard')} icon={<PieChart size={17}/>} label={t('dashboard')}/>
           <MobileTab active={currentView==='analytics'} onClick={()=>setCurrentView('analytics')} icon={<BarChart3 size={17}/>} label={t('analytics')} badgeCount={analyticsAlertCount}/>
-          <div className="flex justify-center -mt-7">
+          {(userRole === 'admin' || userRole === 'data_entry') && <div className="flex justify-center -mt-7">
             <button
               onClick={() => {
                 triggerHaptic(10);
@@ -1099,9 +1136,9 @@ function App() {
             >
               <PlusCircle size={24}/>
             </button>
-          </div>
+          </div>}
           <MobileTab active={currentView==='database'} onClick={()=>setCurrentView('database')} icon={<Database size={17}/>} label={t('database')}/>
-          <MobileTab active={currentView==='master'} onClick={()=>setCurrentView('master')} icon={<Settings size={17}/>} label={t('master_data')}/>
+          {userRole === 'admin' && <MobileTab active={currentView==='master'} onClick={()=>setCurrentView('master')} icon={<Settings size={17}/>} label={t('master_data')}/>}
         </div>
       </nav>
 
@@ -1124,14 +1161,14 @@ function App() {
              </div>
            </div>
            <div className="md:hidden flex items-center gap-1">
-              <button
+              {userRole === 'admin' && <button
                 onClick={() => seedDemoData({ replaceExisting: true, silent: false })}
                 disabled={isSeedingDemo}
                 className="btn-surface p-1.5 text-emerald-700 bg-emerald-50 border border-emerald-200 rounded-lg shadow-sm disabled:opacity-60"
                 title={t('load_demo_data')}
               >
                 <Database size={15}/>
-              </button>
+              </button>}
               <button onClick={()=>setLang(lang==='ar'?'en':'ar')} className="btn-surface p-1.5 text-blue-600 bg-blue-50 border border-blue-100 rounded-lg shadow-sm"><Languages size={15}/></button>
               <button
                 onClick={handleLogout}
@@ -1145,7 +1182,7 @@ function App() {
               <div className="px-3 py-2 rounded-xl border border-slate-200 bg-slate-50/90 text-[12px] font-semibold text-slate-600 flex items-center gap-2">
                 <Activity size={15} className="text-slate-500"/> {lang === 'ar' ? 'بيئة تشغيل مباشرة' : 'Live workspace'}
               </div>
-              <button
+              {userRole === 'admin' && <button
                 onClick={() => seedDemoData({ replaceExisting: true, silent: false })}
                 disabled={isSeedingDemo}
                 className="px-3.5 py-2 rounded-xl border border-emerald-200 bg-emerald-50 text-emerald-700 font-semibold text-sm hover:bg-emerald-100 transition-colors disabled:opacity-60"
@@ -1153,7 +1190,7 @@ function App() {
                 {isSeedingDemo
                   ? t('loading')
                   : t('load_demo_data')}
-              </button>
+              </button>}
            </div>
         </header>
 
@@ -1810,10 +1847,12 @@ function DashboardView({ purchases, enrichedPurchases, isActive = true, t, lang,
   }, [supplierRecommendations]);
 
   const supplierDataQuality = useMemo(() => {
-    if (!supplierRecommendations.length) return { records: 0, vendors: 0 };
-    const records = supplierRecommendations.reduce((sum, s) => sum + (Number(s.sampleCount) || 0), 0);
-    return { records, vendors: supplierRecommendations.length };
-  }, [supplierRecommendations]);
+    const comparableRows = filteredOps.filter((purchase) =>
+      Boolean(String(purchase?.vendor || '').trim()) && cleanPriceValue(purchase?.price) !== null
+    );
+    const vendors = new Set(comparableRows.map((purchase) => String(purchase.vendor).trim()));
+    return { records: comparableRows.length, vendors: vendors.size };
+  }, [filteredOps]);
 
   const supplierQuickSummaryText = useMemo(() => {
     if (!supplierRecommendations.length) return '';
@@ -2540,1082 +2579,6 @@ function DashboardView({ purchases, enrichedPurchases, isActive = true, t, lang,
 // ==========================================
 // 3. شاشة تسجيل الفاتورة
 // ==========================================
-function EntryFormView({ purchases, items, branches, vendors, showMsg, t, lang, settings }) {
-  const [formData, setFormData] = useState({ 
-    date: new Date().toISOString().split('T')[0], code: '', price: '', qty: '1', vendor: '', branch: ''
-  });
-  const [loading, setLoading] = useState(false);
-  const [managerApproved, setManagerApproved] = useState(false);
-  const [showAdvancedPricing, setShowAdvancedPricing] = useState(false);
-  const saveGuardRef = useRef(null);
-  const lastInputSoundAtRef = useRef(0);
-  const managerApprovalThreshold = Number(settings?.managerApprovalThreshold) > 0
-    ? Number(settings.managerApprovalThreshold)
-    : 5000;
-  const selectedItem = useMemo(() => items.find(i => i.code === formData.code), [items, formData.code]);
-
-  const playInputSound = useCallback(() => {
-    const now = Date.now();
-    if (now - lastInputSoundAtRef.current < 70) return;
-    lastInputSoundAtRef.current = now;
-    playUiSound('input');
-  }, []);
-
-  const setFormField = useCallback((field, value) => {
-    setFormData(prev => ({ ...prev, [field]: value }));
-    if (managerApproved) setManagerApproved(false);
-    playInputSound();
-  }, [playInputSound, managerApproved]);
-
-  const itemPurchases = useMemo(() => {
-    if (!formData.code) return EMPTY_LIST;
-    return purchases
-      .filter(p => p.code === formData.code)
-      .map(p => ({ ...p, dateValue: getRecordTimestamp(p) }))
-      .sort((a, b) => a.dateValue - b.dateValue);
-  }, [purchases, formData.code]);
-
-  const currentPrice = Number(formData.price || 0);
-  const qtyValue = Number(formData.qty || 0);
-  const liveTotal = Number.isFinite(currentPrice) && Number.isFinite(qtyValue) ? (currentPrice * qtyValue) : 0;
-  const inlineValidation = useMemo(() => {
-    const qtyRaw = String(formData.qty || '').trim();
-    const priceRaw = String(formData.price || '').trim();
-    const qtyParsed = Number(qtyRaw);
-    const priceParsed = Number(priceRaw);
-
-    const qtyError = qtyRaw && (!Number.isFinite(qtyParsed) || qtyParsed <= 0)
-      ? (lang === 'ar' ? 'الكمية يجب أن تكون رقما موجبا' : 'Quantity must be a positive number')
-      : '';
-    const priceError = priceRaw && (!Number.isFinite(priceParsed) || priceParsed <= 0)
-      ? (lang === 'ar' ? 'السعر يجب أن يكون رقما موجبا' : 'Price must be a positive number')
-      : '';
-
-    return { qtyError, priceError };
-  }, [formData.qty, formData.price, lang]);
-
-  // ✅ احسب التحليل أولاً للحصول على avgPrice المتسق
-  const liveAnalysis = useMemo(() => {
-    if (!formData.price || !formData.code || itemPurchases.length === 0) return null;
-    return calculateDecisionScore(currentPrice, itemPurchases, { ...settings, currentQuantity: qtyValue });
-  }, [currentPrice, itemPurchases, formData.code, formData.price, settings, qtyValue]);
-
-  // ✅ استخدم avgPrice من liveAnalysis (نفس الحسابات)
-  const avgPrice = liveAnalysis?.avgPrice || null;
-  const referencePrice = avgPrice && avgPrice > 0 ? avgPrice : null;
-  const referenceChange = referencePrice && Number.isFinite(currentPrice) ? (currentPrice - referencePrice) : null;
-  const referencePercent = referencePrice && referencePrice > 0 ? (referenceChange / referencePrice) : null;
-  const estimatedExtraCost = referenceChange && referenceChange > 0 && Number.isFinite(qtyValue)
-    ? (referenceChange * qtyValue)
-    : 0;
-  const requiresManagerApproval = estimatedExtraCost >= managerApprovalThreshold;
-
-  const liveRootCause = useMemo(() => {
-    if (!formData.price || !formData.code || itemPurchases.length === 0 || !formData.branch || !formData.vendor) return null;
-    return calculateRootCause(
-      {
-        code: formData.code,
-        branch: formData.branch,
-        vendor: formData.vendor,
-        name: selectedItem?.name,
-        price: currentPrice,
-      },
-      itemPurchases,
-      settings
-    );
-  }, [formData.price, formData.code, formData.branch, formData.vendor, itemPurchases, settings, selectedItem?.name, currentPrice]);
-  const withTimeout = (promise, ms, timeoutMessage) => {
-    return Promise.race([
-      promise,
-      new Promise((_, reject) => setTimeout(() => reject(new Error(timeoutMessage)), ms))
-    ]);
-  };
-
-  const handleSave = async (e) => {
-    e.preventDefault();
-    if (loading) return;
-    if (!formData.code || !formData.price || !formData.vendor || !formData.branch) {
-      const missing = [];
-      if (!formData.code) missing.push(lang === 'ar' ? 'المادة' : 'Item');
-      if (!formData.price) missing.push(lang === 'ar' ? 'السعر' : 'Price');
-      if (!formData.vendor) missing.push(lang === 'ar' ? 'المورد' : 'Vendor');
-      if (!formData.branch) missing.push(lang === 'ar' ? 'الفرع' : 'Branch');
-      showMsg(
-        lang === 'ar' ? 'الرجاء ملء جميع الحقول' : 'Please fill all fields',
-        'warning',
-        lang === 'ar' ? `مفقود: ${missing.join('، ')}` : `Missing: ${missing.join(', ')}`
-      );
-      return;
-    }
-
-    const curP = Number(formData.price);
-    const qtyVal = Number(formData.qty);
-    if (!Number.isFinite(curP) || curP <= 0 || !Number.isFinite(qtyVal) || qtyVal <= 0) {
-      const issues = [];
-      if (!Number.isFinite(curP) || curP <= 0) issues.push(lang === 'ar' ? 'السعر: يجب أن يكون موجب' : 'Price: must be positive');
-      if (!Number.isFinite(qtyVal) || qtyVal <= 0) issues.push(lang === 'ar' ? 'الكمية: يجب أن تكون موجبة' : 'Quantity: must be positive');
-      showMsg(
-        lang === 'ar' ? 'بيانات غير صحيحة' : 'Invalid data',
-        'error',
-        issues.join('\n')
-      );
-      return;
-    }
-
-    setLoading(true);
-    if (saveGuardRef.current) clearTimeout(saveGuardRef.current);
-    saveGuardRef.current = setTimeout(() => {
-      setLoading(false);
-      showMsg(
-        lang === 'ar' ? 'العملية استغرقت وقتاً طويلاً، تحقق من الاتصال ثم أعد المحاولة' : 'The operation took too long, please check connection and retry',
-        'error'
-      );
-    }, 130000);
-
-    try {
-      const selectedItem = items.find(i => i.code === formData.code);
-      const analysis = calculateDecisionScore(curP, itemPurchases, { ...settings, currentQuantity: qtyVal });
-      const fallbackGrade = analysis?.grade || 'C';
-      const fallbackDecision = getDecisionLabelByGrade(fallbackGrade);
-      const referenceAvg = analysis?.avgPrice || 0;
-      const diff = referenceAvg > 0 ? (curP - referenceAvg) : 0;
-      const approvalImpact = referenceAvg > 0 && diff > 0 ? diff * qtyVal : 0;
-
-      if (approvalImpact >= managerApprovalThreshold && !managerApproved) {
-        showMsg(
-          lang === 'ar' ? 'مطلوب اعتماد مدير' : 'Manager approval required',
-          'warning',
-          lang === 'ar'
-            ? `الأثر المالي الزائد ${formatSmartNumber(approvalImpact, 0)} SAR ويتجاوز حد ${formatSmartNumber(managerApprovalThreshold, 0)} SAR. فعّل موافقة المدير قبل الحفظ.`
-            : `Extra impact ${formatSmartNumber(approvalImpact, 0)} SAR exceeds threshold ${formatSmartNumber(managerApprovalThreshold, 0)} SAR. Confirm manager approval before saving.`
-        );
-        setLoading(false);
-        if (saveGuardRef.current) {
-          clearTimeout(saveGuardRef.current);
-          saveGuardRef.current = null;
-        }
-        return;
-      }
-
-      const root = calculateRootCause(
-        {
-          code: formData.code,
-          branch: formData.branch,
-          vendor: formData.vendor,
-          name: selectedItem?.name,
-          price: curP,
-        },
-        itemPurchases,
-        settings
-      );
-      const decisionReasonAr = analysis?.reasons?.[0]?.ar || null;
-      const decisionReasonEn = analysis?.reasons?.[0]?.en || null;
-
-      await withTimeout(
-        addDoc(collection(db, 'purchases'), {
-        ...formData,
-        name: selectedItem?.name || 'Unknown',
-        price: curP,
-        qty: qtyVal,
-        total: curP * qtyVal,
-        diff: diff,
-        status: fallbackGrade,
-        score: analysis?.score ?? null,
-        grade: fallbackGrade,
-        decisionAr: analysis?.decisionAr ?? (fallbackDecision === 'Buy Now' ? 'اشتر الآن' : fallbackDecision === 'Monitor' ? 'راقب' : 'لا تشتر'),
-        decisionEn: analysis?.decisionEn ?? fallbackDecision,
-        reasonAr: decisionReasonAr,
-        reasonEn: decisionReasonEn,
-        causeSource: root?.source ?? null,
-        causeAr: root?.causeAr ?? null,
-        causeEn: root?.causeEn ?? null,
-        recommendationAr: root?.recommendationAr ?? null,
-        recommendationEn: root?.recommendationEn ?? null,
-        managerApprovalRequired: approvalImpact >= managerApprovalThreshold,
-        managerApproved: approvalImpact >= managerApprovalThreshold ? managerApproved : null,
-        managerApprovalThreshold,
-        managerApprovalImpact: approvalImpact,
-        timestamp: Date.now()
-        }),
-        20000,
-        lang === 'ar' ? 'انتهت مهلة الحفظ، تحقق من الاتصال وحاول مجدداً' : 'Save timed out, check your connection and try again'
-      );
-
-      setFormData({ ...formData, code: '', price: '', qty: '1' });
-      setManagerApproved(false);
-      showMsg(
-        lang === 'ar' ? '✓ تم الحفظ بنجاح' : '✓ Saved successfully',
-        'success',
-        lang === 'ar' ? `${formData.code} · ${formData.branch}` : `${formData.code} · ${formData.branch}`
-      );
-      speakSaveSuccess(lang);
-    } catch (err) { 
-      // Log error only in development
-      if (import.meta.env.DEV) {
-        console.error('Save error:', err);
-      }
-      if (err.code === 'permission-denied') {
-        showMsg(
-          lang === 'ar' ? '🔒 خطأ في الصلاحيات' : '🔒 Permission Denied',
-          'error',
-          lang === 'ar' ? 'لا توجد صلاحية لك للحفظ. تحقق من إعدادات الحساب' : 'You lack permission to save. Check your account settings'
-        );
-      } else if (err.code === 'unavailable') {
-        showMsg(
-          lang === 'ar' ? '🌐 الخدمة غير متاحة' : '🌐 Service Unavailable',
-          'error',
-          lang === 'ar' ? 'خادم قاعدة البيانات غير متاح الآن، حاول مجددا' : 'Database server is down. Please retry'
-        );
-      } else {
-        showMsg(
-          lang === 'ar' ? '❌ فشل الحفظ' : '❌ Save Failed',
-          'error',
-          err?.message || (lang === 'ar' ? 'حدث خطأ غير متوقع' : 'Unexpected error occurred')
-        );
-      }
-    } finally {
-      if (saveGuardRef.current) {
-        clearTimeout(saveGuardRef.current);
-        saveGuardRef.current = null;
-      }
-      setLoading(false);
-    }
-  };
-
-  return (
-     <div className="max-w-6xl mx-auto animate-in zoom-in duration-300 space-y-4">
-       <form onSubmit={handleSave} className="bg-[linear-gradient(180deg,rgba(255,255,255,0.99),rgba(246,249,252,0.99))] rounded-[28px] shadow-[0_20px_50px_rgba(15,23,42,0.08)] border border-slate-200 overflow-hidden">
-         <div className="bg-[linear-gradient(135deg,#1f2a3a_0%,#334968_100%)] p-4 phone:p-5 tablet:p-6 text-white flex flex-col phone:flex-row justify-between phone:items-start gap-3">
-           <div className="flex items-start gap-3 phone:gap-4 min-w-0">
-             <div className="w-12 h-12 rounded-2xl bg-white/10 ring-1 ring-white/10 grid place-items-center shrink-0">
-               <PlusCircle className="text-blue-200" size={24}/>
-             </div>
-             <div className="min-w-0">
-               <div className="flex flex-wrap items-center gap-2 mb-1">
-                 <span className="px-2.5 py-1 rounded-full bg-white/10 text-[10px] font-black tracking-[0.16em] uppercase">{lang === 'ar' ? 'إدخال تشغيلي' : 'Operational entry'}</span>
-                 <span className="px-2.5 py-1 rounded-full bg-blue-500/20 text-[10px] font-black tracking-[0.16em] uppercase text-blue-100">Live Costing</span>
-               </div>
-               <h2 className="text-xl phone:text-2xl font-black whitespace-normal break-words">{t('entry')}</h2>
-               <p className="mt-1 text-xs phone:text-sm text-slate-200 font-medium whitespace-normal break-words">{lang === 'ar' ? 'سجل عملية الشراء مع القرار السعري الفوري والمراجعة المرجعية' : 'Record a purchase with live pricing guidance and reference review'}</p>
-             </div>
-           </div>
-          </div>
-
-         <div className="p-4 phone:p-6 tablet:p-8 laptop:p-10 space-y-5 tablet:space-y-6">
-           <div className="erp-toolbar p-4 tablet:p-5">
-             <div className="flex items-center gap-2 mb-4">
-               <CalendarDays size={16} className="text-slate-500"/>
-               <h3 className="text-sm phone:text-base font-black text-slate-800">{lang === 'ar' ? 'بيانات العملية' : 'Transaction details'}</h3>
-             </div>
-             <div className="grid grid-cols-1 tablet:grid-cols-2 gap-4 tablet:gap-6">
-                <div className="space-y-2">
-                   <label className="text-[10px] font-black text-slate-400 uppercase tracking-widest flex items-center gap-2"><CalendarDays size={14}/> {t('date')}</label>
-                   <input type="date" required className="input-field" value={formData.date} onChange={e=>setFormField('date', e.target.value)} />
-                </div>
-                <div className="space-y-2">
-                   <label className="text-[10px] font-black text-slate-400 uppercase tracking-widest flex items-center gap-2"><MapPin size={14}/> {t('branch')}</label>
-                   <select required className="input-field" value={formData.branch} onChange={e=>setFormField('branch', e.target.value)}>
-                      <option value="">-- {t('branch')} --</option>
-                      {branches.map(b => <option key={b.id} value={b.name}>{b.name}</option>)}
-                   </select>
-                </div>
-             </div>
-                </div>
-
-                 <div className="erp-toolbar p-4 tablet:p-5 space-y-2">
-                   <div className="flex items-center gap-2 mb-1">
-                    <Store size={16} className="text-slate-500"/>
-                    <h3 className="text-sm phone:text-base font-black text-slate-800">{lang === 'ar' ? 'المورد' : 'Supplier'}</h3>
-                   </div>
-                <label className="text-[10px] font-black text-slate-400 uppercase tracking-widest flex items-center gap-2"><Store size={14}/> {t('vendor')}</label>
-               <select required className="input-field" value={formData.vendor} onChange={e=>setFormField('vendor', e.target.value)}>
-                   <option value="">-- {t('vendor')} --</option>
-                   {vendors.map(v => <option key={v.id} value={v.name}>{v.name}</option>)}
-                </select>
-             </div>
-
-                 <div className="erp-toolbar p-4 tablet:p-5">
-                  <div className="flex items-center gap-2 mb-4">
-                    <Package size={16} className="text-slate-500"/>
-                    <h3 className="text-sm phone:text-base font-black text-slate-800">{lang === 'ar' ? 'تفاصيل الصنف والتسعير' : 'Item and pricing details'}</h3>
-                  </div>
-                  <div className="grid grid-cols-1 tablet:grid-cols-3 gap-4 tablet:gap-6">
-                <div className="space-y-2">
-                   <label className="text-[10px] font-black text-slate-400 uppercase tracking-widest flex items-center gap-2"><Package size={14}/> {t('item')}</label>
-                   <select required className="input-field border-blue-200" value={formData.code} onChange={e=>setFormField('code', e.target.value)}>
-                      <option value="">-- {t('item')} --</option>
-                      {items.map(i => <option key={i.id} value={i.code}>{i.name} (#{i.code})</option>)}
-                   </select>
-                </div>
-                <div className="space-y-2">
-                   <label className="text-[10px] font-black text-slate-400 uppercase tracking-widest flex items-center gap-2"><Database size={14}/> {t('qty')}</label>
-                   <input type="number" required className={`input-field text-center ${inlineValidation.qtyError ? 'border-red-300 ring-1 ring-red-100' : ''}`} value={formData.qty} onChange={e=>setFormField('qty', e.target.value)} />
-                   {inlineValidation.qtyError && (
-                     <p className="text-[10px] font-black text-red-600">{inlineValidation.qtyError}</p>
-                   )}
-                </div>
-                <div className="space-y-2">
-                   <label className="text-[10px] font-black text-slate-400 uppercase tracking-widest flex items-center gap-2"><Wallet size={14}/> {t('price')}</label>
-                   <div className="relative">
-                    <input type="number" step="0.01" required className={`input-field text-blue-600 pl-14 text-lg phone:text-xl ${inlineValidation.priceError ? 'border-red-300 ring-1 ring-red-100' : ''}`} value={formData.price} onChange={e=>setFormField('price', e.target.value)} placeholder="0.00" />
-                      <span className="absolute left-4 top-4 font-black text-slate-300 text-xs">SAR</span>
-                   </div>
-                   {inlineValidation.priceError && (
-                     <p className="text-[10px] font-black text-red-600">{inlineValidation.priceError}</p>
-                   )}
-                </div>
-               </div>
-             </div>
-
-             {selectedItem && formData.price && (
-               <div className="space-y-4">
-                 {/* Main decision block */}
-                 {liveAnalysis ? (
-                   <div className={`p-4 phone:p-5 tablet:p-6 rounded-2xl border-2 ${getGradeStyle(liveAnalysis.grade).border} ${getGradeStyle(liveAnalysis.grade).bg}`}>
-                     <div className="flex flex-col tablet:flex-row items-start justify-between gap-4 mb-5">
-                       <div>
-                         <p className="text-[10px] font-black uppercase tracking-widest text-slate-500 mb-1">{t('purchase_analysis')}</p>
-                         <div className="flex items-center gap-3">
-                           <div>
-                             <p className={`text-base phone:text-lg font-black ${getGradeStyle(liveAnalysis.grade).text}`}>
-                                 {lang === 'ar'
-                                   ? (liveAnalysis.decisionAr || liveAnalysis.decisionEn || getLocalizedDecisionLabel(liveAnalysis.grade, true))
-                                   : (liveAnalysis.decisionEn || liveAnalysis.decisionAr || getLocalizedDecisionLabel(liveAnalysis.grade, false))}
-                             </p>
-                             <p className="text-[11px] phone:text-xs font-bold text-slate-500">
-                               {lang === 'ar' ? 'مؤشر قرار الشراء' : 'Purchase decision index'}: {liveAnalysis.score > 0 ? '+' : ''}{formatSmartNumber(liveAnalysis.score, 1)} · {liveAnalysis.sampleCount} {t('samples')}
-                             </p>
-                           </div>
-                         </div>
-                       </div>
-                       <div className="text-right bg-white/60 px-4 py-3 rounded-xl w-full tablet:w-auto">
-                         <p className="text-[10px] font-black text-slate-500 uppercase mb-1">{lang==='ar'?'إجمالي الفاتورة':'Invoice Total'}</p>
-                         <p className="text-lg phone:text-xl font-black text-slate-900 tabular-nums break-all">{liveTotal.toLocaleString('en-US',{maximumFractionDigits:2})} <span className="text-xs font-bold text-slate-400">SAR</span></p>
-                           {estimatedExtraCost > 0 && (
-                             <p className="mt-1 text-[11px] font-black text-red-700">
-                               {lang === 'ar'
-                                 ? `تكلفة زائدة متوقعة: ${formatSmartNumber(estimatedExtraCost, 0)} SAR`
-                                 : `Expected extra cost: ${formatSmartNumber(estimatedExtraCost, 0)} SAR`}
-                             </p>
-                           )}
-                       </div>
-                     </div>
-
-                     {/* Reason */}
-                     {liveAnalysis.reasons.length > 0 && (
-                       <div className="px-4 py-3 bg-white/60 rounded-xl text-xs phone:text-sm text-slate-700 font-bold">
-                         <span className="text-[10px] font-black uppercase tracking-widest text-slate-400 block mb-1">{t('reason')}</span>
-                         <span>{lang === 'ar' ? (liveAnalysis.reasons[0]?.ar || liveAnalysis.reasons[0]?.en) : (liveAnalysis.reasons[0]?.en || liveAnalysis.reasons[0]?.ar)}</span>
-                       </div>
-                     )}
-
-                     {liveRootCause && (
-                       <div className="px-4 py-3 bg-white/70 rounded-xl text-xs phone:text-sm border border-slate-200">
-                         <span className="text-[10px] font-black uppercase tracking-widest text-slate-400 block mb-1">{t('cause')}</span>
-                         <p className="font-black text-slate-700 mb-1">{lang === 'ar' ? liveRootCause.causeAr : liveRootCause.causeEn}</p>
-                         <span className="text-[10px] font-black uppercase tracking-widest text-slate-400 block mt-2 mb-1">{t('recommendation')}</span>
-                         <p className="font-bold text-slate-600">{lang === 'ar' ? liveRootCause.recommendationAr : liveRootCause.recommendationEn}</p>
-                       </div>
-                     )}
-                   </div>
-                 ) : (
-                   <div className="p-5 rounded-2xl border-2 border-slate-200 bg-slate-50 text-center">
-                     <Info size={20} className="text-slate-400 mx-auto mb-2"/>
-                     <p className="text-sm font-bold text-slate-500">{t('no_history')}</p>
-                   </div>
-                 )}
-
-                 {(liveAnalysis || referencePrice != null) && (
-                   <div className="elevated-card p-3 md:p-4">
-                     <button
-                       type="button"
-                       onClick={() => setShowAdvancedPricing((v) => !v)}
-                       className="w-full flex items-center justify-between text-sm font-semibold text-slate-700"
-                     >
-                       <span>{lang === 'ar' ? 'تفاصيل المقارنة السعرية' : 'Advanced price details'}</span>
-                       <ChevronDown size={16} className={`transition-transform ${showAdvancedPricing ? 'rotate-180' : ''}`} />
-                     </button>
-                     {showAdvancedPricing && (
-                       <div className="mt-3 space-y-3">
-                         {liveAnalysis && (
-                           <div className="grid grid-cols-1 phone:grid-cols-2 laptop:grid-cols-4 gap-3">
-                             {[
-                               { label: t('avg_price_hist'), val: formatSmartNumber(liveAnalysis.avgPrice, 2), color: 'text-slate-700' },
-                               { label: t('min_price'), val: formatSmartNumber(liveAnalysis.minPrice, 2), color: 'text-emerald-700' },
-                               { label: t('max_price'), val: formatSmartNumber(liveAnalysis.maxPrice, 2), color: 'text-red-700' },
-                               { label: t('last_purchase_price'), val: formatSmartNumber(liveAnalysis.lastPrice, 2), color: 'text-blue-700' },
-                             ].map(item => (
-                               <div key={item.label} className="bg-white rounded-lg border border-slate-200 p-3 text-center">
-                                 <p className="text-[10px] font-black uppercase tracking-widest text-slate-400">{item.label}</p>
-                                 <p className={`mt-2 text-lg font-black tabular-nums ${item.color}`}>{item.val} <span className="text-xs text-slate-300">SAR</span></p>
-                               </div>
-                             ))}
-                           </div>
-                         )}
-
-                         {referencePrice != null && (
-                           <div className="grid grid-cols-1 phone:grid-cols-2 gap-3">
-                             <div className="bg-white rounded-lg border border-slate-200 p-3">
-                               <p className="text-[10px] font-black uppercase tracking-widest text-slate-400">{t('price_change_value')}</p>
-                               <p className={`mt-2 text-lg tablet:text-xl font-black tabular-nums break-all ${referenceChange != null && referenceChange > 0 ? 'text-red-600' : 'text-emerald-600'}`}>
-                                 {referenceChange != null ? formatSmartNumber(referenceChange, 2) : '—'} <span className="text-sm text-slate-400">SAR</span>
-                               </p>
-                             </div>
-                             <div className="bg-white rounded-lg border border-slate-200 p-3">
-                               <p className="text-[10px] font-black uppercase tracking-widest text-slate-400">{t('price_change_percent')}</p>
-                               <p className={`mt-2 text-lg tablet:text-xl font-black tabular-nums break-all ${referencePercent != null && referencePercent > 0 ? 'text-red-600' : 'text-emerald-600'}`}>
-                                 {referencePercent != null ? formatPercent(referencePercent, 1) : '—'}
-                               </p>
-                             </div>
-                           </div>
-                         )}
-                       </div>
-                     )}
-                   </div>
-                 )}
-               </div>
-             )}
-
-             {requiresManagerApproval && (
-               <div className="rounded-xl border border-amber-300 bg-amber-50 px-4 py-3">
-                 <p className="text-xs font-black text-amber-800">
-                   {lang === 'ar'
-                     ? `يتطلب اعتماد مدير لأن التكلفة الزائدة المتوقعة (${formatSmartNumber(estimatedExtraCost, 0)} SAR) تتجاوز حد ${formatSmartNumber(managerApprovalThreshold, 0)} SAR.`
-                     : `Manager approval is required because expected extra cost (${formatSmartNumber(estimatedExtraCost, 0)} SAR) exceeds ${formatSmartNumber(managerApprovalThreshold, 0)} SAR.`}
-                 </p>
-                 <label className="mt-2 inline-flex items-center gap-2 text-xs font-bold text-amber-900">
-                   <input
-                     type="checkbox"
-                     className="h-4 w-4"
-                     checked={managerApproved}
-                     onChange={(e) => setManagerApproved(e.target.checked)}
-                   />
-                   {lang === 'ar' ? 'تمت مراجعة واعتماد المدير لهذه الفاتورة' : 'Manager has reviewed and approved this invoice'}
-                 </label>
-               </div>
-             )}
-
-             <div className="hidden tablet:flex flex-col tablet:flex-row gap-4 pt-8 border-t-2 border-slate-50">
-                 <button type="button" disabled={loading} onClick={()=>{ setFormData({...formData, code:'', price:''}); setManagerApproved(false); }} className="btn-surface tablet:order-1 order-2 flex-1 py-3 bg-white text-slate-500 rounded-md border border-slate-200 font-semibold flex justify-center items-center gap-2 transition-colors hover:bg-slate-50 disabled:opacity-50">{t('clear')}</button>
-                 <button type="submit" disabled={loading} className="btn-surface tablet:order-2 order-1 flex-[2] py-3.5 bg-blue-600 text-white rounded-md font-semibold text-base tablet:text-lg flex justify-center items-center gap-3 shadow-sm transition-colors hover:bg-blue-700 active:scale-[0.99] disabled:opacity-50">
-                   {loading ? <div className="w-6 h-6 border-4 border-white/30 border-t-white animate-spin rounded-full"></div> : <><Save size={24}/> {t('save')}</>}
-                </button>
-             </div>
-             <div className="tablet:hidden -mx-1 pt-2">
-               <div className="rounded-[22px] border border-slate-200/90 bg-white/95 backdrop-blur px-3 py-3 shadow-[0_16px_32px_rgba(15,23,42,0.12)]">
-                 <div className="flex items-center justify-between gap-3 mb-3">
-                   <div className="min-w-0">
-                     <p className="text-[10px] font-black uppercase tracking-[0.16em] text-slate-400">{lang === 'ar' ? 'إجراء سريع' : 'Quick action'}</p>
-                     <p className="text-xs font-bold text-slate-600 break-words">{lang === 'ar' ? 'احفظ العملية أو امسح الحقول بسرعة' : 'Save this entry or reset the fields quickly'}</p>
-                   </div>
-                   <div className="rounded-xl bg-slate-50 border border-slate-200 px-3 py-2 text-right shrink-0">
-                     <p className="text-[10px] font-black uppercase tracking-[0.14em] text-slate-400">{lang === 'ar' ? 'الإجمالي' : 'Total'}</p>
-                     <p className="text-sm font-black text-slate-900 tabular-nums">{formatSmartNumber(liveTotal, 2)} <span className="text-[10px] text-slate-400">SAR</span></p>
-                   </div>
-                 </div>
-                 <div className="grid grid-cols-2 gap-2">
-                   <button type="button" disabled={loading} onClick={()=>{ setFormData({...formData, code:'', price:''}); setManagerApproved(false); }} className="btn-surface py-3 bg-white text-slate-500 rounded-xl border border-slate-200 font-semibold flex justify-center items-center gap-2 transition-colors hover:bg-slate-50 disabled:opacity-50">{t('clear')}</button>
-                   <button type="submit" disabled={loading} className="btn-surface py-3 bg-blue-600 text-white rounded-xl font-semibold flex justify-center items-center gap-2 shadow-sm transition-colors hover:bg-blue-700 active:scale-[0.99] disabled:opacity-50">
-                     {loading ? <div className="w-5 h-5 border-4 border-white/30 border-t-white animate-spin rounded-full"></div> : <><Save size={18}/> {t('save')}</>}
-                   </button>
-                 </div>
-               </div>
-             </div>
-          </div>
-       </form>
-    </div>
-  );
-}
-
-// ==========================================
-// 4. شاشة السجل التاريخي (Database)
-// ==========================================
-function DatabaseView({ purchases, enrichedPurchases, isActive = true, showMsg, t, lang, settings, onQuickAdd }) {
-  const [search, setSearch] = useState('');
-  const [fromDate, setFromDate] = useState('');
-  const [toDate, setToDate] = useState('');
-  const [selectedDeal, setSelectedDeal] = useState(null);
-  const [expandedCardId, setExpandedCardId] = useState(null);
-  const [showAdvancedFilters, setShowAdvancedFilters] = useState(false);
-  const [deleteBackup, setDeleteBackup] = useState(() => readPurchasesDeleteBackup());
-  const [isRestoringDeleted, setIsRestoringDeleted] = useState(false);
-  const ar = lang === 'ar';
-
-  const persistDeleteBackup = useCallback((payload) => {
-    try {
-      if (!payload || !Array.isArray(payload.records) || payload.records.length === 0) {
-        localStorage.removeItem(PURCHASES_DELETE_BACKUP_KEY);
-        setDeleteBackup(null);
-        return true;
-      }
-      localStorage.setItem(PURCHASES_DELETE_BACKUP_KEY, JSON.stringify(payload));
-      setDeleteBackup(payload);
-      return true;
-    } catch {
-      return false;
-    }
-  }, []);
-
-  const clearDeleteBackup = useCallback(() => {
-    try {
-      localStorage.removeItem(PURCHASES_DELETE_BACKUP_KEY);
-    } catch {
-      // Ignore local storage cleanup errors.
-    }
-    setDeleteBackup(null);
-  }, []);
-
-  const deleteBackupLabel = useMemo(() => {
-    if (!deleteBackup?.deletedAt) return '';
-    const parsed = new Date(deleteBackup.deletedAt);
-    if (Number.isNaN(parsed.getTime())) return '';
-    return parsed.toLocaleString(ar ? 'ar-SA' : 'en-GB', {
-      year: 'numeric',
-      month: 'numeric',
-      day: 'numeric',
-      hour: 'numeric',
-      minute: '2-digit',
-    });
-  }, [deleteBackup, ar]);
-
-  const cleanVendorLabel = useCallback((vendor) => {
-    const raw = String(vendor || '').trim();
-    if (!raw) return '—';
-    const cleaned = raw.replace(/^(?:مورد|supplier)\s*[:-]?\s*/i, '').trim();
-    return cleaned || raw;
-  }, []);
-
-  const cleanItemLabel = useCallback((item, code) => {
-    const raw = String(item || '').trim();
-    if (!raw) return code || '—';
-    const cleaned = raw.replace(/^(?:صنف|item)\s*[:-]?\s*/i, '').trim();
-    return cleaned || raw;
-  }, []);
-
-  const formatDateDisplay = useCallback((value) => {
-    if (!value) return '—';
-    const d = new Date(value);
-    if (Number.isNaN(d.getTime())) return String(value);
-    return d.toLocaleDateString('en-GB');
-  }, []);
-
-  const sourcePurchases = isActive ? purchases : EMPTY_LIST;
-  const enriched = useMemo(
-    () => (isActive ? (enrichedPurchases || enrichPurchasesWithScores(sourcePurchases, settings)) : EMPTY_LIST),
-    [isActive, enrichedPurchases, sourcePurchases, settings]
-  );
-
-  const filtered = useMemo(() => {
-    let list = enriched;
-    const normalizedQuery = normalizeSearchValue(search);
-    // text + date filters
-    list = list.filter((p) => {
-      if (!normalizedQuery) return true;
-      return (
-        normalizeSearchValue(p.vendor).includes(normalizedQuery) ||
-        normalizeSearchValue(p.name).includes(normalizedQuery) ||
-        normalizeSearchValue(p.code).includes(normalizedQuery)
-      );
-    }).filter(p => {
-      if (!fromDate && !toDate) return true;
-      const date = new Date(p.date).setHours(0,0,0,0);
-      const from = fromDate ? new Date(fromDate).setHours(0,0,0,0) : null;
-      const to = toDate ? new Date(toDate).setHours(0,0,0,0) : null;
-      if (from && date < from) return false;
-      if (to && date > to) return false;
-      return true;
-    });
-    return [...list].sort((a, b) => getRecordTimestamp(b) - getRecordTimestamp(a));
-  }, [enriched, search, fromDate, toDate]);
-
-  const clearFilters = useCallback(() => {
-    setSearch('');
-    setFromDate('');
-    setToDate('');
-    setShowAdvancedFilters(false);
-  }, []);
-
-  const visibleSummary = useMemo(() => ({
-    total: filtered.length,
-    highRisk: filtered.filter((p) => Number.isFinite(Number(p.score)) && Number(p.score) < (settings.gradeC ?? -10)).length,
-  }), [filtered, settings.gradeC]);
-
-  const filteredTotalValue = useMemo(
-    () => filtered.reduce((sum, p) => {
-      const fallbackTotal = Number(p.price || 0) * Number(p.qty || 0);
-      const resolvedTotal = p.total ?? fallbackTotal;
-      return sum + Number(resolvedTotal || 0);
-    }, 0),
-    [filtered]
-  );
-
-  const averageScore = useMemo(() => {
-    const scores = filtered.map((p) => Number(p.score)).filter(Number.isFinite);
-    if (!scores.length) return null;
-    return scores.reduce((sum, value) => sum + value, 0) / scores.length;
-  }, [filtered]);
-
-  const uniqueVendorCount = useMemo(() => {
-    const values = filtered
-      .map((p) => cleanVendorLabel(p.vendor))
-      .filter((value) => value && value !== '—');
-    return new Set(values).size;
-  }, [filtered, cleanVendorLabel]);
-
-  const latestRecordDate = filtered[0]?.date ? formatDateDisplay(filtered[0].date) : '—';
-
-  const exportExcel = () => {
-    const header = `Date,Branch,Vendor,Item,Code,Price,Qty,Total,Score,Grade,Decision,Cause,Recommendation\n`;
-    const rows = filtered.map(p => `${p.date},${p.branch},${p.vendor},${p.name},${p.code},${p.price},${p.qty},${p.total},${p.score ?? ''},${p.grade ?? p.status ?? ''},${ar ? (p.decisionAr ?? '') : (p.decisionEn ?? '')},${ar ? (p.causeAr ?? '') : (p.causeEn ?? '')},${ar ? (p.recommendationAr ?? '') : (p.recommendationEn ?? '')}`).join('\n');
-    const blob = new Blob([header + rows], { type: 'text/csv;charset=utf-8;' });
-    const link = document.createElement("a");
-    link.href = URL.createObjectURL(blob);
-    link.setAttribute("download", "purchase_log.csv");
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
-  };
-
-  const deleteAll = async () => {
-    const confirmed = confirm(ar ? '⚠️ تحذير: سيتم حذف جميع السجلات بلا رجعة. هل أنت متأكد؟' : '⚠️ Warning: All records will be permanently deleted. Are you sure?');
-    if (!confirmed) return;
-    try {
-      const docs = await getDocs(collection(db, 'purchases'));
-      const count = docs.docs.length;
-      if (!count) {
-        showMsg(
-          ar ? 'لا توجد سجلات للحذف' : 'No records to delete',
-          'warning'
-        );
-        return;
-      }
-      const backupPayload = {
-        deletedAt: new Date().toISOString(),
-        records: docs.docs.map((d) => ({ ...d.data() })),
-      };
-      const backupSaved = persistDeleteBackup(backupPayload);
-      await Promise.all(docs.docs.map(d => deleteDoc(doc(db, 'purchases', d.id))));
-      showMsg(
-        ar ? '✓ تم الحذف' : '✓ Deleted',
-        'success',
-        backupSaved
-          ? (ar ? `${count} سجل تم حذفه ويمكن استرجاع آخر حذف` : `${count} records deleted. Last delete can be restored`)
-          : (ar ? `${count} سجل تم حذفه بنجاح` : `${count} records permanently deleted`)
-      );
-    } catch {
-      showMsg(
-        ar ? '❌ فشل الحذف' : '❌ Delete Failed',
-        'error',
-        ar ? 'تعذر الوصول إلى قاعدة البيانات' : 'Database connection failed'
-      );
-    }
-  };
-
-  const restoreDeletedPurchases = useCallback(async () => {
-    if (!deleteBackup?.records?.length || isRestoringDeleted) return;
-
-    const shouldRestore = purchases.length > 0
-      ? confirm(ar ? 'يوجد سجلات حالية. استرجاع النسخة المحذوفة سيضيفها إلى السجل الحالي. هل تريد المتابعة؟' : 'Current records already exist. Restoring will add the deleted snapshot to the existing log. Continue?')
-      : true;
-
-    if (!shouldRestore) return;
-
-    setIsRestoringDeleted(true);
-    try {
-      await Promise.all(
-        deleteBackup.records.map((entry) => addDoc(collection(db, 'purchases'), { ...entry }))
-      );
-      const restoredCount = deleteBackup.records.length;
-      clearDeleteBackup();
-      showMsg(
-        ar ? 'تم استرجاع البيانات' : 'Data restored',
-        'success',
-        ar ? `تمت إعادة ${restoredCount} سجل من آخر حذف` : `${restoredCount} records restored from the last delete`
-      );
-    } catch {
-      showMsg(
-        ar ? 'تعذر استرجاع البيانات' : 'Restore failed',
-        'error',
-        ar ? 'حدثت مشكلة أثناء إعادة السجلات المحذوفة' : 'A problem occurred while restoring deleted records'
-      );
-    } finally {
-      setIsRestoringDeleted(false);
-    }
-  }, [ar, clearDeleteBackup, deleteBackup, isRestoringDeleted, purchases.length, showMsg]);
-
-  // Build deal analysis for selected item
-  const dealAnalysis = useMemo(() => {
-    if (!selectedDeal) return null;
-    const history = purchases
-      .filter(p => p.code === selectedDeal.code && p.id !== selectedDeal.id)
-      .map(p => ({ price: p.price }));
-    return calculateDecisionScore(selectedDeal.price, history, settings);
-  }, [selectedDeal, purchases, settings]);
-
-  const dealRootCause = useMemo(() => {
-    if (!selectedDeal) return null;
-    const history = purchases.filter(p => p.code === selectedDeal.code && p.id !== selectedDeal.id);
-    return calculateRootCause(selectedDeal, history, settings);
-  }, [selectedDeal, purchases, settings]);
-
-  return (
-    <div className="max-w-7xl mx-auto space-y-4 animate-in fade-in duration-700">
-      {/* Deal Analysis Modal */}
-      {selectedDeal && (
-        <div className="fixed inset-0 bg-black/50 z-50 flex items-center justify-center p-3 phone:p-4" onClick={() => setSelectedDeal(null)}>
-          <div className="bg-white rounded-3xl shadow-2xl max-w-lg w-full p-4 phone:p-6 tablet:p-8 relative max-h-[88vh] overflow-y-auto" onClick={e => e.stopPropagation()}>
-            <button onClick={() => setSelectedDeal(null)} className="btn-surface absolute top-4 left-4 p-2 text-slate-400 hover:text-red-500 transition-colors"><X size={20}/></button>
-            <h3 className="font-black text-lg phone:text-xl mb-1">{t('analyze_deal')}</h3>
-            <p className="text-xs phone:text-sm text-slate-500 mb-3">{cleanItemLabel(selectedDeal.name, selectedDeal.code)} — {cleanVendorLabel(selectedDeal.vendor)} — {formatDateDisplay(selectedDeal.date)}</p>
-            <div className="mb-5 flex flex-wrap gap-2 text-[11px] font-semibold text-slate-600">
-              {selectedDeal.branch && (
-                <span className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full border border-slate-200 bg-slate-50">
-                  <Building2 size={12} />
-                  {ar ? `الفرع المشتري: ${selectedDeal.branch}` : `Buying branch: ${selectedDeal.branch}`}
-                </span>
-              )}
-              {selectedDeal.vendor && (
-                <span className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full border border-slate-200 bg-white">
-                  <Store size={12} />
-                  {cleanVendorLabel(selectedDeal.vendor)}
-                </span>
-              )}
-            </div>
-            {dealAnalysis ? (
-              <div className="space-y-4">
-                <div className={`p-5 rounded-2xl border-2 ${getGradeStyle(dealAnalysis.grade).border} ${getGradeStyle(dealAnalysis.grade).bg}`}>
-                  <div className="flex items-center gap-4">
-                    <div>
-                      <p className={`text-lg phone:text-xl font-black ${getGradeStyle(dealAnalysis.grade).text}`}>
-                        {ar
-                          ? (dealAnalysis.decisionAr || dealAnalysis.decisionEn || getLocalizedDecisionLabel(dealAnalysis.grade, true))
-                          : (dealAnalysis.decisionEn || dealAnalysis.decisionAr || getLocalizedDecisionLabel(dealAnalysis.grade, false))}
-                      </p>
-                      <p className="text-xs phone:text-sm text-slate-500">{t('score')}: {dealAnalysis.score > 0 ? '+' : ''}{formatSmartNumber(dealAnalysis.score, 1)}</p>
-                    </div>
-                  </div>
-                </div>
-                <div className="grid grid-cols-1 phone:grid-cols-2 gap-3">
-                  {[
-                    [t('avg_price_hist'), formatSmartNumber(dealAnalysis.avgPrice, 2)],
-                    [t('min_price'), formatSmartNumber(dealAnalysis.minPrice, 2)],
-                    [t('max_price'), formatSmartNumber(dealAnalysis.maxPrice, 2)],
-                    [t('last_purchase_price'), formatSmartNumber(dealAnalysis.lastPrice, 2)],
-                  ].map(([label, val]) => (
-                    <div key={label} className="bg-slate-50 rounded-xl p-3 border">
-                      <p className="text-[10px] font-black uppercase text-slate-400">{label}</p>
-                      <p className="text-base phone:text-lg font-black text-slate-800 break-all">{val} SAR</p>
-                    </div>
-                  ))}
-                </div>
-                {dealAnalysis.reasons.length > 0 && (
-                  <div className="px-4 py-3 bg-slate-50 rounded-xl border text-sm">
-                    <p className="font-black text-slate-500 uppercase text-[10px] mb-1">{t('reason')}</p>
-                    <p className="font-bold text-slate-700">{ar ? (dealAnalysis.reasons[0]?.ar || dealAnalysis.reasons[0]?.en) : (dealAnalysis.reasons[0]?.en || dealAnalysis.reasons[0]?.ar)}</p>
-                  </div>
-                )}
-                {dealRootCause && (
-                  <div className="px-4 py-3 bg-blue-50 rounded-xl border border-blue-200 text-sm">
-                    <p className="font-black text-blue-500 uppercase text-[10px] mb-1">{t('cause')}</p>
-                    <p className="font-black text-slate-800 mb-2">{ar ? dealRootCause.causeAr : dealRootCause.causeEn}</p>
-                    <p className="font-black text-blue-500 uppercase text-[10px] mb-1">{t('recommendation')}</p>
-                    <p className="font-bold text-slate-700">{ar ? dealRootCause.recommendationAr : dealRootCause.recommendationEn}</p>
-                  </div>
-                )}
-              </div>
-            ) : (
-              <p className="text-center text-slate-400 font-bold py-8">{t('no_history')}</p>
-            )}
-          </div>
-        </div>
-      )}
-
-      <div className="elevated-card overflow-hidden p-4 phone:p-5 md:p-6 bg-[linear-gradient(135deg,rgba(255,255,255,0.99),rgba(245,248,252,0.99))]">
-        <div className="flex flex-col laptop:flex-row laptop:items-end laptop:justify-between gap-4">
-          <div className="min-w-0">
-            <div className="flex flex-wrap items-center gap-2 mb-2">
-              <span className="erp-subtle-chip">{ar ? 'سجل تشغيلي' : 'Operations log'}</span>
-              <span className="erp-subtle-chip">{visibleSummary.total} {t('results')}</span>
-              {visibleSummary.highRisk > 0 && <span className="erp-subtle-chip status-high">{visibleSummary.highRisk} {t('high_risk')}</span>}
-            </div>
-            <h2 className="text-xl md:text-2xl font-black text-slate-900">{ar ? 'قاعدة بيانات المشتريات' : 'Purchase database'}</h2>
-            <p className="mt-1 text-sm text-slate-500 font-medium break-words">{ar ? 'تابع السجل الكامل، حلل الصفقات، وراجع السلوك السعري بسرعة.' : 'Review the full log, analyze deals, and track pricing behavior quickly.'}</p>
-          </div>
-          <div className="flex flex-wrap gap-2">
-            <button onClick={exportExcel} className="btn-surface px-4 py-2.5 bg-emerald-50 text-emerald-700 rounded-xl border border-emerald-200 font-semibold flex items-center justify-center gap-2 hover:bg-emerald-100 transition-colors text-sm">
-              <Download size={16}/> {t('export')}
-            </button>
-            <button onClick={onQuickAdd} className="btn-surface px-4 py-2.5 bg-blue-600 text-white rounded-xl border border-blue-600 font-semibold flex items-center justify-center gap-2 hover:bg-blue-700 transition-colors text-sm">
-              <PlusCircle size={16}/> {t('add_purchase')}
-            </button>
-          </div>
-        </div>
-
-        <div className="mt-4 grid grid-cols-2 laptop:grid-cols-4 gap-3">
-          {[
-            { key: 'value', label: ar ? 'القيمة الظاهرة' : 'Visible value', value: `${formatSmartNumber(filteredTotalValue, 0)} SAR`, tone: 'text-slate-900' },
-            { key: 'vendors', label: ar ? 'الموردون النشطون' : 'Active vendors', value: uniqueVendorCount, tone: 'text-[#4d6e9d]' },
-            { key: 'score', label: ar ? 'متوسط المؤشر' : 'Average score', value: averageScore != null ? `${averageScore > 0 ? '+' : ''}${formatSmartNumber(averageScore, 1)}` : '—', tone: averageScore != null && averageScore < 0 ? 'text-red-600' : 'text-emerald-600' },
-            { key: 'latest', label: ar ? 'آخر عملية ظاهرة' : 'Latest visible record', value: latestRecordDate, tone: 'text-slate-700' },
-          ].map((stat) => (
-            <div key={stat.key} className="rounded-2xl border border-slate-200 bg-white/85 px-4 py-3 shadow-[0_10px_22px_rgba(15,23,42,0.05)] min-w-0">
-              <p className="text-[10px] font-black uppercase tracking-[0.16em] text-slate-400 whitespace-normal break-words">{stat.label}</p>
-              <p className={`mt-2 text-sm phone:text-[15px] font-bold whitespace-normal break-words ${stat.tone}`}>{stat.value}</p>
-            </div>
-          ))}
-        </div>
-      </div>
-
-      <div className="bg-white rounded-2xl border border-slate-200 shadow-md flex flex-col md:h-[calc(100vh-280px)] overflow-hidden">
-        {/* Toolbar */}
-        <div className="p-3 phone:p-4 tablet:p-5 border-b bg-slate-50/50 space-y-3">
-          <div className="flex flex-col phone:flex-row gap-2">
-            <div className="relative w-full grow group">
-              <input type="text" placeholder={t('search')} className="input-field pl-4 pr-11 py-2.5 rounded-xl w-full" value={search} onChange={e=>setSearch(e.target.value)} />
-              <Search size={18} className="absolute right-3 top-3 text-slate-300"/>
-            </div>
-
-          </div>
-
-          <div className="flex flex-wrap items-center gap-2">
-            <button
-              type="button"
-              onClick={() => setShowAdvancedFilters((v) => !v)}
-              className="btn-surface px-3 py-2 bg-white text-slate-600 rounded-xl border border-slate-200 font-semibold text-xs flex items-center gap-2"
-            >
-              <SlidersHorizontal size={14}/>
-              {t('advanced_filters')}
-              <ChevronDown size={14} className={`transition-transform ${showAdvancedFilters ? 'rotate-180' : ''}`} />
-            </button>
-            <span className="erp-subtle-chip">{`${visibleSummary.total} ${t('results')}`}</span>
-            <span className={`erp-subtle-chip ${visibleSummary.highRisk > 0 ? 'status-high' : ''}`}>{`${visibleSummary.highRisk} ${t('high_risk')}`}</span>
-            {deleteBackup?.records?.length > 0 && (
-              <span className="erp-subtle-chip status-watch">{`${t('saved_backup')}: ${deleteBackup.records.length} ${t('records')}${deleteBackupLabel ? ` • ${deleteBackupLabel}` : ''}`}</span>
-            )}
-          </div>
-
-          {showAdvancedFilters && (
-            <div className="space-y-2 pt-1">
-              <div className="grid grid-cols-1 phone:grid-cols-2 tablet:grid-cols-[1fr_auto_1fr] gap-2 items-center w-full">
-                <input type="date" className="input-field p-2 text-sm" value={fromDate} onChange={e=>setFromDate(e.target.value)}/>
-                <span className="hidden tablet:block text-slate-400 font-bold text-center">→</span>
-                <input type="date" className="input-field p-2 text-sm" value={toDate} onChange={e=>setToDate(e.target.value)}/>
-              </div>
-              <div className="grid grid-cols-1 phone:grid-cols-2 gap-2">
-                <button onClick={exportExcel} className="btn-surface px-3 py-2.5 bg-emerald-50 text-emerald-700 rounded-xl border border-emerald-100 font-semibold flex items-center justify-center gap-2 hover:bg-emerald-100 transition-colors text-sm w-full">
-                  <Download size={16}/> {t('export')}
-                </button>
-                <button onClick={clearFilters} className="btn-surface px-3 py-2.5 bg-white text-slate-600 rounded-xl border border-slate-200 font-semibold flex items-center justify-center gap-2 hover:bg-slate-50 transition-colors text-sm w-full">
-                  <RotateCcw size={16}/> {t('reset_filters')}
-                </button>
-              </div>
-              <div className="flex flex-wrap items-center gap-3">
-                <button onClick={deleteAll} className="text-xs text-red-600 font-semibold hover:text-red-700 inline-flex items-center gap-1.5">
-                  <Trash2 size={14}/> {t('delete_all')}
-                </button>
-                {deleteBackup?.records?.length > 0 && (
-                  <button
-                    type="button"
-                    onClick={restoreDeletedPurchases}
-                    disabled={isRestoringDeleted}
-                    className="btn-surface inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-blue-200 bg-blue-50 text-blue-700 text-xs font-semibold hover:bg-blue-100 disabled:opacity-60 disabled:cursor-not-allowed"
-                  >
-                    <RotateCcw size={14}/>
-                    {isRestoringDeleted
-                      ? t('restoring')
-                      : t('restore_last_delete')}
-                  </button>
-                )}
-              </div>
-            </div>
-          )}
-        </div>
-
-        <div className="md:hidden flex-1 overflow-auto no-scrollbar p-2.5 space-y-3 bg-slate-50/40">
-          {filtered.map(p => {
-            const gs = getGradeStyle(p.grade);
-            const dec = ar
-              ? (p.decisionAr || p.decisionEn || getLocalizedDecisionLabel(p.grade || p.status, true))
-              : (p.decisionEn || p.decisionAr || getLocalizedDecisionLabel(p.grade || p.status, false));
-            return (
-              <div key={p.id} className="bg-white rounded-2xl border border-slate-200 p-3 shadow-[0_8px_18px_rgba(15,23,42,0.05)] space-y-3">
-                <div className="flex items-start justify-between gap-2">
-                  <div className="min-w-0">
-                    <p className="text-[9px] font-black text-blue-500 mb-0.5">#{p.code}</p>
-                    <p className="font-black text-slate-800 text-xs phone:text-sm whitespace-normal break-words">{cleanItemLabel(p.name, p.code)}</p>
-                    <p className="text-[11px] text-slate-500 font-bold mt-1 whitespace-normal break-words">{cleanVendorLabel(p.vendor)}</p>
-                    <p className="text-[11px] text-slate-400 font-bold mt-1 whitespace-nowrap">{formatDateDisplay(p.date)}</p>
-                  </div>
-                  <span className={`inline-flex items-center whitespace-nowrap px-2 py-1 rounded-lg font-black text-[11px] border shrink-0 ${gs.badge}`}>{dec}</span>
-                </div>
-
-                <div className="grid grid-cols-2 gap-2">
-                  <div className="bg-slate-50 rounded-lg p-2 border border-slate-100">
-                    <p className="text-[9px] font-black text-slate-400 uppercase">{t('price')}</p>
-                    <p className="mt-0.5 text-xs font-black text-slate-800 break-all">{p.price?.toFixed(2)} SAR</p>
-                  </div>
-                  <div className="bg-slate-50 rounded-lg p-2 border border-slate-100">
-                    <p className="text-[9px] font-black text-slate-400 uppercase">{t('score')}</p>
-                    <p className={`mt-0.5 text-xs font-black ${p.score >= 0 ? 'text-emerald-600' : 'text-red-600'}`}>{p.score != null ? `${p.score > 0 ? '+' : ''}${formatSmartNumber(p.score, 1)}` : '—'}</p>
-                  </div>
-                </div>
-
-                <div className="grid grid-cols-2 gap-2">
-                  <div className="bg-slate-50 rounded-lg p-2 border border-slate-100">
-                    <p className="text-[9px] font-black text-slate-400 uppercase">{t('qty')}</p>
-                    <p className="mt-0.5 text-xs font-black text-slate-800">{formatSmartNumber(p.qty, 0)}</p>
-                  </div>
-                  <div className="bg-slate-50 rounded-lg p-2 border border-slate-100">
-                    <p className="text-[9px] font-black text-slate-400 uppercase">{ar ? 'الإجمالي' : 'Total'}</p>
-                    <p className="mt-0.5 text-xs font-black text-slate-800 break-all">{formatSmartNumber(p.total ?? (Number(p.price || 0) * Number(p.qty || 0)), 2)} SAR</p>
-                  </div>
-                </div>
-
-                <div className="space-y-1.5 pt-0.5">
-                  <button onClick={() => setSelectedDeal(p)} className="btn-surface w-full px-3 py-2 rounded-md bg-blue-600 text-white border border-blue-600 font-semibold text-xs flex items-center justify-center gap-2">
-                    <Search size={16}/> {t('analyze_deal')}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setExpandedCardId(expandedCardId === p.id ? null : p.id)}
-                    className="w-full text-xs font-semibold text-slate-600 flex items-center justify-center gap-1"
-                  >
-                    {expandedCardId === p.id ? t('hide_details') : t('show_details')}
-                    <ChevronDown size={14} className={`transition-transform ${expandedCardId === p.id ? 'rotate-180' : ''}`} />
-                  </button>
-                </div>
-
-                {expandedCardId === p.id && (
-                  <div className="space-y-2 text-[11px] border-t border-slate-100 pt-2">
-                    <div>
-                      <p className="font-black text-slate-400 uppercase text-[10px] mb-1">{t('cause')}</p>
-                      <p className="font-semibold text-slate-700 break-words">{ar ? (p.causeAr || '—') : (p.causeEn || '—')}</p>
-                    </div>
-                    <div>
-                      <p className="font-black text-slate-400 uppercase text-[10px] mb-1">{t('recommendation')}</p>
-                      <p className="font-semibold text-slate-600 break-words">{ar ? (p.recommendationAr || '—') : (p.recommendationEn || '—')}</p>
-                    </div>
-                    <button onClick={() => { if (confirm(t('delete_confirm'))) deleteDoc(doc(db, 'purchases', p.id)); }} className="w-full mt-1 px-3 py-2 rounded-md bg-red-50 text-red-700 border border-red-100 font-semibold text-sm flex items-center justify-center gap-2">
-                      <Trash2 size={16}/> {t('delete')}
-                    </button>
-                  </div>
-                )}
-              </div>
-            );
-          })}
-          {filtered.length === 0 && (
-            <EmptyState
-              isRTL={ar}
-              icon={<Database size={44} />}
-              title={t('no_results_for_filters')}
-              message={t('broaden_search_hint')}
-              action={{ label: t('reset_filters'), onClick: clearFilters }}
-              secondaryAction={{ label: t('add_purchase'), onClick: onQuickAdd }}
-            />
-          )}
-        </div>
-
-        <div className="hidden md:block flex-1 overflow-auto no-scrollbar bg-white">
-          <table className="w-full text-right text-xs md:text-sm min-w-[1080px] xl:min-w-0 border-separate border-spacing-0">
-            <thead className="bg-[linear-gradient(180deg,#2b3d56_0%,#334968_100%)] text-white sticky top-0 z-10">
-              <tr>
-                <th className="p-4 font-black uppercase tracking-widest text-[10px] opacity-60">{t('date')}</th>
-                <th className="p-4 font-black uppercase tracking-widest text-[10px] opacity-60">{t('vendor')}</th>
-                <th className="p-4 font-black uppercase tracking-widest text-[10px] opacity-60">{t('item')}</th>
-                <th className="p-4 font-black uppercase tracking-widest text-[10px] opacity-60 text-center">{t('price')}</th>
-                <th className="p-4 font-black uppercase tracking-widest text-[10px] opacity-60 text-center">{t('score')}</th>
-                <th className="p-4 font-black uppercase tracking-widest text-[10px] opacity-60 text-center">{t('signal')}</th>
-                <th className="p-4 font-black uppercase tracking-widest text-[10px] opacity-60 text-center w-[260px]">{t('cause')}</th>
-                <th className="p-4 font-black uppercase tracking-widest text-[10px] opacity-60 text-center w-[260px]">{t('recommendation')}</th>
-                <th className="p-4 w-24"></th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-slate-100">
-              {filtered.length === 0 && (
-                <tr>
-                  <td colSpan={9} className="p-8 text-center">
-                    <EmptyState
-                      isRTL={ar}
-                      icon={<Database size={48} />}
-                      title={t('no_matching_results')}
-                      message={t('adjust_filters_or_add')}
-                      action={{ label: t('reset_filters'), onClick: clearFilters }}
-                      secondaryAction={{ label: t('add_purchase'), onClick: onQuickAdd }}
-                    />
-                  </td>
-                </tr>
-              )}
-              {filtered.map(p => {
-                const gs = getGradeStyle(p.grade);
-                const dec = ar
-                  ? (p.decisionAr || p.decisionEn || getLocalizedDecisionLabel(p.grade || p.status, true))
-                  : (p.decisionEn || p.decisionAr || getLocalizedDecisionLabel(p.grade || p.status, false));
-                return (
-                  <tr key={p.id} className="hover:bg-blue-50/50 transition-all group align-top">
-                    <td className="p-4 font-bold text-slate-500 tabular-nums whitespace-nowrap">{formatDateDisplay(p.date)}</td>
-                    <td className="p-4 font-black text-slate-900">{cleanVendorLabel(p.vendor)}</td>
-                    <td className="p-4">
-                      <span className="text-[10px] font-black text-blue-500 block">#{p.code}</span>
-                      <span className="font-black text-slate-700">{cleanItemLabel(p.name, p.code)}</span>
-                    </td>
-                    <td className="p-4 text-center font-black tabular-nums">{p.price?.toFixed(2)}</td>
-                    <td className="p-4 text-center">
-                      {p.score != null ? (
-                        <span className={`font-black text-sm tabular-nums ${p.score >= 0 ? 'text-emerald-600' : 'text-red-600'}`}>
-                          {p.score > 0 ? '+' : ''}{formatSmartNumber(p.score, 1)}
-                        </span>
-                      ) : <span className="text-slate-300">—</span>}
-                    </td>
-                    <td className="p-4 text-center">
-                      <span className={`inline-flex items-center whitespace-nowrap px-2 py-1 rounded-lg font-black text-[11px] border ${gs.badge}`}>{dec}</span>
-                    </td>
-                    <td className="p-4 text-start align-top max-w-[260px] w-[260px]">
-                      <span className="block text-[12px] font-semibold text-slate-700 whitespace-normal break-words leading-6">{ar ? (p.causeAr || '—') : (p.causeEn || '—')}</span>
-                    </td>
-                    <td className="p-4 text-start align-top max-w-[260px] w-[260px]">
-                      <span className="block text-[12px] font-semibold text-slate-600 whitespace-normal break-words leading-6">{ar ? (p.recommendationAr || '—') : (p.recommendationEn || '—')}</span>
-                    </td>
-                    <td className="p-4">
-                      <div className="flex items-center gap-2 justify-center">
-                        <button onClick={() => setSelectedDeal(p)} className="text-blue-200 hover:text-blue-600 transition-all" title={t('analyze_deal')}><Search size={16}/></button>
-                        <button onClick={() => { if (confirm(t('delete_confirm'))) deleteDoc(doc(db, 'purchases', p.id)); }} className="text-red-200 hover:text-red-500 transition-all"><Trash2 size={16}/></button>
-                      </div>
-                    </td>
-                  </tr>
-                );
-              })}
-            </tbody>
-          </table>
-        </div>
-      </div>
-    </div>
-  );
-}
-
-// --- المكونات UI ---
-
-function StatCard({ title, val, unit = null, icon, color }) {
-  return (
-    <div className={`relative min-w-0 p-4 phone:p-5 md:p-6 rounded-[22px] border border-slate-200 bg-[linear-gradient(180deg,rgba(255,255,255,0.98),rgba(247,250,252,0.98))] shadow-[0_12px_30px_rgba(15,23,42,0.06)] transition-all hover:shadow-[0_20px_40px_rgba(15,23,42,0.09)] hover:border-slate-300 group overflow-hidden ${color}`}>
-      <div className="absolute inset-x-0 top-0 h-1 bg-[linear-gradient(90deg,#d8e4f3_0%,#5f83b4_45%,#d8e4f3_100%)] opacity-80"></div>
-      <div className="relative z-10 min-w-0">
-        <div className="flex justify-between items-start mb-5 gap-3">
-          <div className="min-w-0 flex-1">
-            <span className="block text-[10px] font-black uppercase tracking-[0.16em] text-slate-400 whitespace-normal break-words">{title}</span>
-            <div className="mt-2 w-10 h-[2px] rounded-full bg-slate-200"></div>
-          </div>
-          <div className="p-2.5 bg-[linear-gradient(135deg,#f5f8fc_0%,#e8eef7_100%)] text-[#4d6e9d] rounded-xl ring-1 ring-slate-200 group-hover:bg-[linear-gradient(135deg,#edf3fb_0%,#dde8f7_100%)] transition-colors">{icon}</div>
-        </div>
-        <div className="min-w-0">
-          <div className="flex flex-wrap items-end gap-x-2 gap-y-1 min-w-0 max-w-full">
-            <span className="text-[1.65rem] phone:text-3xl md:text-[2.2rem] leading-none font-black text-slate-900 tabular-nums whitespace-normal break-all">{val}</span>
-            {unit && <span className="text-[11px] font-bold uppercase tracking-[0.14em] text-slate-400 pb-1 whitespace-normal break-words">{unit}</span>}
-          </div>
-        </div>
-      </div>
-    </div>
-  );
-}
 
 function MenuBtn({ active, onClick, icon, label, collapsed = false }) {
   return (
@@ -4624,433 +3587,5 @@ function AnalyticsView({ purchases, enrichedPurchases, isActive = true, t, lang,
       </div>
     )}
     </>
-  );
-}
-
-// ==========================================
-// MASTER DATA VIEW
-// ==========================================
-function MasterDataView({ items, branches, vendors, showMsg, t, lang, engineSettings, setEngineSettings }) {
-  const ar = lang === 'ar';
-  const [tab, setTab] = useState('items');
-  const [name, setName] = useState('');
-  const [price, setPrice] = useState('');
-  const [searchTerm, setSearchTerm] = useState('');
-  const [localSettings, setLocalSettings] = useState(() => ({ ...DEFAULT_ENGINE_SETTINGS, ...engineSettings }));
-  const [editingId, setEditingId] = useState(null);
-  const [editingName, setEditingName] = useState('');
-  const [editingPrice, setEditingPrice] = useState('');
-
-  const nextItemCode = useMemo(() => {
-    const codes = items.map(x => parseInt(x.code, 10)).filter(n => !isNaN(n));
-    const max = codes.length ? Math.max(...codes) : 0;
-    return String(max + 1).padStart(3, '0');
-  }, [items]);
-
-  const activeRecords = tab === 'items' ? items : tab === 'vendors' ? vendors : branches;
-  const filteredActiveRecords = useMemo(() => {
-    const q = String(searchTerm || '').trim().toLowerCase();
-    if (!q) return activeRecords;
-    return activeRecords.filter((record) => {
-      const nameText = String(record?.name || '').toLowerCase();
-      const codeText = String(record?.code || '').toLowerCase();
-      return nameText.includes(q) || codeText.includes(q);
-    });
-  }, [activeRecords, searchTerm]);
-  const normalizeMasterName = useCallback((value) => String(value || '').trim().toLowerCase(), []);
-  const hasDuplicateName = useCallback((candidate, excludeId = null) => {
-    const normalizedCandidate = normalizeMasterName(candidate);
-    if (!normalizedCandidate) return false;
-    return activeRecords.some((record) => normalizeMasterName(record.name) === normalizedCandidate && record.id !== excludeId);
-  }, [activeRecords, normalizeMasterName]);
-
-  const weightSum = localSettings.priceWeight + localSettings.consistencyWeight + localSettings.trendWeight;
-  const weightsValid = weightSum === 100;
-  const thresholdsValid = localSettings.gradeA > localSettings.gradeB && localSettings.gradeB > localSettings.gradeC;
-
-  const handleSaveSettings = () => {
-    if (!weightsValid || !thresholdsValid) return;
-    setEngineSettings(localSettings);
-    showMsg(
-      ar ? '✓ الإعدادات محفوظة' : '✓ Settings Saved',
-      'success',
-      ar ? 'تم تحديث أوزان وعتبات الدرجات' : 'Scoring engine updated'
-    );
-  };
-
-  const resetSettings = () => {
-    setLocalSettings({ ...DEFAULT_ENGINE_SETTINGS });
-  };
-
-  const handleAdd = async () => {
-    const trimmedName = name.trim();
-    if (!trimmedName) return;
-    if (hasDuplicateName(trimmedName)) {
-      showMsg(
-        ar ? 'الاسم مكرر' : 'Duplicate name',
-        'warning',
-        ar ? 'يوجد سجل بنفس الاسم بالفعل' : 'A record with the same name already exists'
-      );
-      return;
-    }
-    try {
-      let typeLabel = '';
-      if (tab === 'items') {
-        await addDoc(collection(db, 'items'), { name: trimmedName, code: nextItemCode, initialPrice: Number(price) || 0 });
-        typeLabel = ar ? 'مادة جديدة' : 'New item';
-      } else if (tab === 'vendors') {
-        await addDoc(collection(db, 'vendors'), { name: trimmedName });
-        typeLabel = ar ? 'مورد جديد' : 'New vendor';
-      } else if (tab === 'branches') {
-        await addDoc(collection(db, 'branches'), { name: trimmedName });
-        typeLabel = ar ? 'فرع جديد' : 'New branch';
-      }
-      setName('');
-      setPrice('');
-      showMsg(
-        ar ? '✓ تمت الإضافة' : '✓ Added',
-        'success',
-        `${typeLabel}: ${trimmedName}`
-      );
-    } catch {
-      showMsg(
-        ar ? '❌ فشلت الإضافة' : '❌ Add Failed',
-        'error',
-        ar ? 'تعذر الوصول إلى قاعدة البيانات' : 'Database error'
-      );
-    }
-  };
-
-  const startEditing = (record) => {
-    setEditingId(record.id);
-    setEditingName(record.name || '');
-    setEditingPrice(record.initialPrice != null ? String(record.initialPrice) : '');
-  };
-
-  const cancelEditing = () => {
-    setEditingId(null);
-    setEditingName('');
-    setEditingPrice('');
-  };
-
-  const handleEditSave = async (record) => {
-    const trimmedName = editingName.trim();
-    if (!trimmedName) return;
-    if (hasDuplicateName(trimmedName, record.id)) {
-      showMsg(
-        ar ? 'الاسم مكرر' : 'Duplicate name',
-        'warning',
-        ar ? 'يوجد سجل آخر بنفس الاسم، اختر اسمًا مختلفًا' : 'Another record already uses this name'
-      );
-      return;
-    }
-
-    try {
-      const payload = { name: trimmedName };
-      if (tab === 'items') {
-        payload.initialPrice = Number(editingPrice) || 0;
-      }
-
-      await updateDoc(doc(db, tab, record.id), payload);
-      showMsg(
-        ar ? '✓ تم التعديل' : '✓ Updated',
-        'success',
-        ar ? `تم تحديث ${trimmedName}` : `${trimmedName} updated successfully`
-      );
-      cancelEditing();
-    } catch {
-      showMsg(
-        ar ? '❌ فشل التعديل' : '❌ Update Failed',
-        'error',
-        ar ? 'تعذر حفظ التغييرات في قاعدة البيانات' : 'Could not save changes to database'
-      );
-    }
-  };
-
-  const handleDeleteRecord = async (record) => {
-    const label = record?.name || record?.code || (ar ? 'هذا السجل' : 'this record');
-    const confirmed = confirm(
-      ar
-        ? `هل أنت متأكد من حذف ${label}؟`
-        : `Are you sure you want to delete ${label}?`
-    );
-    if (!confirmed) return;
-
-    try {
-      await deleteDoc(doc(db, tab, record.id));
-      if (editingId === record.id) cancelEditing();
-      showMsg(
-        ar ? '✓ تم الحذف' : '✓ Deleted',
-        'success',
-        ar ? `تم حذف ${label}` : `${label} deleted successfully`
-      );
-    } catch {
-      showMsg(
-        ar ? '❌ فشل الحذف' : '❌ Delete Failed',
-        'error',
-        ar ? 'تعذر حذف السجل من قاعدة البيانات' : 'Could not delete the record from database'
-      );
-    }
-  };
-
-  return (
-    <div className="space-y-6 animate-in fade-in duration-500">
-      <div className="elevated-card p-1 flex gap-1">
-        {[
-          { key: 'items', label: ar ? 'الأصناف' : 'Items' },
-          { key: 'vendors', label: ar ? 'الموردين' : 'Vendors' },
-          { key: 'branches', label: ar ? 'الفروع' : 'Branches' },
-          { key: 'engine', label: ar ? 'إعدادات التقييم' : 'Engine Settings' },
-        ].map((tabItem) => (
-          <button
-            key={tabItem.key}
-            onClick={() => setTab(tabItem.key)}
-            className={`btn-surface flex-1 px-3 py-2.5 rounded-xl text-xs font-black transition-all ${tab === tabItem.key ? 'bg-blue-600 text-white shadow-sm' : 'text-slate-500 hover:bg-slate-100'}`}
-          >
-            {tabItem.label}
-          </button>
-        ))}
-      </div>
-      {tab === 'engine' ? (
-        <div className="p-4 phone:p-6 tablet:p-8 laptop:p-12 space-y-6 tablet:space-y-8 max-w-2xl">
-          <div>
-            <h3 className="text-xl font-black text-slate-800 flex items-center gap-2 mb-1">
-              <Zap className="text-blue-500" size={22}/> {t('engine_settings')}
-            </h3>
-            <p className="text-sm text-slate-400 font-bold">
-              {ar ? 'تحكم في المعادلة التي يستخدمها النظام لتقييم كل عملية شراء' : 'Control the formula the engine uses to score each purchase'}
-            </p>
-          </div>
-          <div className="space-y-5 bg-slate-50 rounded-2xl p-4 phone:p-6 border-2 border-slate-100">
-            <p className="text-[10px] font-black uppercase tracking-widest text-slate-500 mb-4">
-              {ar ? 'أوزان المعادلة' : 'Formula Weights'} —{' '}
-              <span className={weightsValid ? 'text-emerald-600' : 'text-red-600'}>
-                {ar ? `المجموع: ${weightSum}/100` : `Sum: ${weightSum}/100`}
-              </span>
-            </p>
-            {[
-              { key: 'priceWeight', label: t('price_weight'), color: 'bg-red-400', desc: ar ? 'تأثير فرق السعر عن المتوسط' : 'Impact of price vs. avg' },
-              { key: 'consistencyWeight', label: t('consistency_weight'), color: 'bg-blue-400', desc: ar ? 'مكافأة ثبات الأسعار' : 'Reward for price stability' },
-              { key: 'trendWeight', label: t('trend_weight'), color: 'bg-amber-400', desc: ar ? 'خصم عند ارتفاع السعر مع الوقت' : 'Penalty when price keeps rising' },
-            ].map(({ key, label, color, desc }) => (
-              <div key={key} className="space-y-2">
-                <div className="flex flex-col phone:flex-row justify-between phone:items-center gap-2">
-                  <div>
-                    <span className="font-black text-slate-700 text-sm">{label}</span>
-                    <p className="text-[10px] text-slate-400 font-bold">{desc}</p>
-                  </div>
-                  <div className="flex items-center gap-2">
-                    <input
-                      type="number" min="0" max="100" step="5"
-                      className="w-16 text-center font-black text-slate-700 border-2 border-slate-200 rounded-lg py-1 text-sm focus:border-blue-400 focus:outline-none"
-                      value={localSettings[key]}
-                      onChange={e => setLocalSettings(prev => ({ ...prev, [key]: Math.max(0, Math.min(100, Number(e.target.value))) }))}
-                    />
-                    <span className="text-slate-400 font-bold text-sm">%</span>
-                  </div>
-                </div>
-                <div className="h-2 bg-slate-200 rounded-full overflow-hidden">
-                  <div className={`h-full rounded-full transition-all duration-300 ${color}`} style={{ width: `${Math.min(100, localSettings[key])}%` }}></div>
-                </div>
-              </div>
-            ))}
-          </div>
-          <div className="space-y-4 bg-slate-50 rounded-2xl p-4 phone:p-6 border-2 border-slate-100">
-            <p className="text-[10px] font-black uppercase tracking-widest text-slate-500 mb-4">
-              {t('grade_thresholds')}
-              {!thresholdsValid && <span className="text-red-500 mr-2">{ar ? ' — يجب A > B > C' : ' — must be A > B > C'}</span>}
-            </p>
-            {[
-              { key: 'gradeA', grade: 'A', label: ar ? 'حد Buy Now' : 'Buy Now threshold', gs: getGradeStyle('A') },
-              { key: 'gradeB', grade: 'B', label: ar ? 'حد Monitor' : 'Monitor threshold', gs: getGradeStyle('B') },
-              { key: 'gradeC', grade: 'C', label: ar ? 'حد Do Not Buy' : 'Do Not Buy threshold', gs: getGradeStyle('C') },
-            ].map(({ key, grade, label, gs }) => (
-              <div key={key} className="flex flex-col phone:flex-row phone:items-center justify-between gap-4">
-                <div className="flex items-center gap-3 min-w-0">
-                  <span className={`px-2 h-8 rounded-lg font-black text-xs flex items-center justify-center border ${gs.badge}`}>{getDecisionLabelByGrade(grade)}</span>
-                  <span className="font-bold text-slate-600 text-sm break-words">{label}</span>
-                </div>
-                <input
-                  type="number" step="1"
-                  className={`w-24 text-center font-black border-2 rounded-lg py-2 text-sm focus:outline-none ${gs.border} ${gs.bg} ${gs.text}`}
-                  value={localSettings[key]}
-                  onChange={e => setLocalSettings(prev => ({ ...prev, [key]: Number(e.target.value) }))}
-                />
-              </div>
-            ))}
-            <div className="mt-4 p-4 rounded-xl border border-slate-200 bg-white">
-              <p className="text-[10px] font-black uppercase tracking-widest text-slate-400 mb-3">{ar ? 'القرارات المقابلة' : 'Corresponding Decisions'}</p>
-              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
-                {[
-                  { grade: 'A', dec: ar ? 'اشتر الآن' : 'Buy Now' },
-                  { grade: 'B', dec: ar ? 'راقب' : 'Monitor' },
-                  { grade: 'C', dec: ar ? 'لا تشتر' : 'Do Not Buy' },
-                  { grade: 'D', dec: ar ? 'لا تشتر' : 'Do Not Buy' },
-                ].map(({ grade, dec }) => {
-                  const gs = getGradeStyle(grade);
-                  return (
-                    <div key={grade} className={`flex items-center justify-between px-3 py-2 rounded-lg border ${gs.border} ${gs.bg}`}>
-                      <span className={`font-black text-xs ${gs.text}`}>{getDecisionLabelByGrade(grade)}</span>
-                      <span className={`font-bold text-xs ${gs.text}`}>{dec}</span>
-                    </div>
-                  );
-                })}
-              </div>
-            </div>
-          </div>
-          <div className="space-y-4 bg-slate-50 rounded-2xl p-4 phone:p-6 border-2 border-slate-100">
-            <p className="text-[10px] font-black uppercase tracking-widest text-slate-500 mb-2">
-              {ar ? 'إعدادات المخاطر' : 'Risk Settings'}
-            </p>
-            <div className="grid grid-cols-1 tablet:grid-cols-3 gap-3">
-              <div className="bg-white border rounded-xl p-4">
-                <p className="text-[10px] font-black text-slate-400 uppercase mb-1">{t('risky_threshold')}</p>
-                <input
-                  type="number" min="0.02" max="0.5" step="0.01"
-                  className="w-full input-field py-2 text-center font-black"
-                  value={localSettings.riskyThreshold}
-                  onChange={e => setLocalSettings(prev => ({ ...prev, riskyThreshold: Number(e.target.value) }))}
-                />
-                <p className="text-[10px] text-slate-400 mt-1 font-bold">{ar ? 'مثال: 0.10 = 10%' : 'Example: 0.10 = 10%'}</p>
-              </div>
-              <div className="bg-white border rounded-xl p-4">
-                <p className="text-[10px] font-black text-slate-400 uppercase mb-1">{t('bad_supplier_threshold')}</p>
-                <input
-                  type="number" min="-50" max="20" step="1"
-                  className="w-full input-field py-2 text-center font-black"
-                  value={localSettings.badSupplierThreshold}
-                  onChange={e => setLocalSettings(prev => ({ ...prev, badSupplierThreshold: Number(e.target.value) }))}
-                />
-                <p className="text-[10px] text-slate-400 mt-1 font-bold">{ar ? 'أي مورد أقل من هذا الحد يعتبر خطير' : 'Vendors below this average are flagged risky'}</p>
-              </div>
-              <div className="bg-white border rounded-xl p-4">
-                <p className="text-[10px] font-black text-slate-400 uppercase mb-1">{t('sensitivity')}</p>
-                <input
-                  type="number" min="0.5" max="2" step="0.1"
-                  className="w-full input-field py-2 text-center font-black"
-                  value={localSettings.sensitivity}
-                  onChange={e => setLocalSettings(prev => ({ ...prev, sensitivity: Number(e.target.value) }))}
-                />
-                <p className="text-[10px] text-slate-400 mt-1 font-bold">{ar ? 'كلما زادت القيمة زادت صرامة الإنذار' : 'Higher value means stricter alerts'}</p>
-              </div>
-            </div>
-          </div>
-          <div className="flex flex-col tablet:flex-row gap-4">
-            <button onClick={resetSettings} className="btn-surface flex-1 py-4 bg-slate-100 text-slate-600 rounded-2xl font-black flex items-center justify-center gap-2 hover:bg-slate-200 transition-all">
-              <RotateCcw size={18}/> {ar ? 'إعادة تعيين' : 'Reset'}
-            </button>
-            <button
-              onClick={handleSaveSettings}
-              disabled={!weightsValid || !thresholdsValid}
-              className="btn-surface flex-[2] py-4 bg-blue-600 text-white rounded-2xl font-black flex items-center justify-center gap-2 hover:bg-blue-700 transition-all shadow-lg shadow-blue-500/30 disabled:opacity-40 disabled:cursor-not-allowed active:scale-95">
-              <Save size={20}/> {t('save_settings')}
-            </button>
-          </div>
-        </div>
-      ) : (
-        <div className="p-4 phone:p-6 tablet:p-8 laptop:p-12">
-          <div className="mb-4 phone:mb-5">
-            <div className="relative">
-              <Search size={16} className={`absolute top-1/2 -translate-y-1/2 text-slate-400 ${ar ? 'right-3' : 'left-3'}`} />
-              <input
-                type="text"
-                placeholder={
-                  tab === 'items'
-                    ? (ar ? 'بحث في الأصناف بالاسم أو الكود...' : 'Search items by name or code...')
-                    : tab === 'vendors'
-                    ? (ar ? 'بحث في الموردين...' : 'Search vendors...')
-                    : (ar ? 'بحث في الفروع...' : 'Search branches...')
-                }
-                className={`input-field w-full ${ar ? 'pr-10' : 'pl-10'}`}
-                value={searchTerm}
-                onChange={(e) => setSearchTerm(e.target.value)}
-              />
-            </div>
-          </div>
-
-          <div className="flex flex-col tablet:flex-row gap-4 tablet:gap-5 mb-8 tablet:mb-10 bg-blue-50/50 p-4 phone:p-6 tablet:p-8 rounded-2xl border-2 border-blue-100">
-            <input type="text" placeholder="Name" className="input-field flex-[2]" value={name} onChange={e=>setName(e.target.value)} />
-            {tab==='items' && (
-              <>
-                <input type="text" placeholder="Code" className="input-field flex-1 bg-slate-50 text-slate-500" value={nextItemCode} readOnly />
-                <input type="number" placeholder={t('ref_price')} className="input-field flex-1" value={price} onChange={e=>setPrice(e.target.value)} />
-              </>
-            )}
-            <button onClick={handleAdd} className="btn-surface w-full tablet:w-auto px-6 tablet:px-10 py-4 bg-blue-600 text-white rounded-2xl font-black shadow-xl hover:bg-blue-700 transition-all flex items-center justify-center gap-3 shrink-0 active:scale-95"><PlusCircle size={22}/> Add</button>
-          </div>
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
-            {filteredActiveRecords.map(x => {
-              const isEditing = editingId === x.id;
-              return (
-                <div key={x.id} className="p-5 border-2 border-slate-100 rounded-3xl bg-white flex flex-col gap-4 group hover:border-blue-400 transition-all shadow-sm">
-                  <div className="flex items-start justify-between gap-3">
-                    <div className="flex-1 min-w-0">
-                      {x.code && <span className="text-[10px] font-black text-blue-500 mb-1 leading-none block">#{x.code}</span>}
-                      {isEditing ? (
-                        <div className="space-y-3">
-                          <input
-                            type="text"
-                            className="input-field w-full"
-                            value={editingName}
-                            onChange={(e) => setEditingName(e.target.value)}
-                            placeholder={ar ? 'اسم السجل' : 'Record name'}
-                          />
-                          {tab === 'items' && (
-                            <>
-                              <input
-                                type="text"
-                                className="input-field w-full bg-slate-50 text-slate-500"
-                                value={x.code || ''}
-                                readOnly
-                              />
-                              <input
-                                type="number"
-                                className="input-field w-full"
-                                value={editingPrice}
-                                onChange={(e) => setEditingPrice(e.target.value)}
-                                placeholder={t('ref_price')}
-                              />
-                            </>
-                          )}
-                        </div>
-                      ) : (
-                        <>
-                          <span className="font-black text-slate-700 text-sm md:text-base block">{x.name}</span>
-                          {x.initialPrice > 0 && <span className="text-[9px] font-bold text-slate-400 mt-1 uppercase block">REF: {x.initialPrice} SAR</span>}
-                        </>
-                      )}
-                    </div>
-                    <button onClick={() => handleDeleteRecord(x)} className="btn-surface text-slate-200 hover:text-red-500 p-2 bg-slate-50 rounded-xl transition-all active:scale-90"><Trash2 size={18}/></button>
-                  </div>
-                  <div className="flex gap-2">
-                    {isEditing ? (
-                      <>
-                        <button onClick={() => handleEditSave(x)} className="btn-surface flex-1 px-4 py-2.5 bg-blue-600 text-white rounded-xl font-black text-xs flex items-center justify-center gap-2 hover:bg-blue-700 transition-all">
-                          <Save size={16}/> {ar ? 'حفظ التعديل' : 'Save'}
-                        </button>
-                        <button onClick={cancelEditing} className="btn-surface px-4 py-2.5 bg-slate-100 text-slate-600 rounded-xl font-black text-xs flex items-center justify-center gap-2 hover:bg-slate-200 transition-all">
-                          <X size={16}/> {ar ? 'إلغاء' : 'Cancel'}
-                        </button>
-                      </>
-                    ) : (
-                      <button onClick={() => startEditing(x)} className="btn-surface flex-1 px-4 py-2.5 bg-slate-100 text-slate-700 rounded-xl font-black text-xs hover:bg-slate-200 transition-all">
-                        {ar ? 'تعديل' : 'Edit'}
-                      </button>
-                    )}
-                  </div>
-                </div>
-              );
-            })}
-            {filteredActiveRecords.length === 0 && (
-              <div className="sm:col-span-2 lg:col-span-3 p-6 rounded-2xl border border-slate-200 bg-slate-50 text-center">
-                <p className="text-sm font-bold text-slate-500">
-                  {ar ? 'لا توجد نتائج مطابقة للبحث' : 'No matching records found'}
-                </p>
-              </div>
-            )}
-          </div>
-        </div>
-      )}
-    </div>
   );
 }
