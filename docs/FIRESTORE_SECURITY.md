@@ -42,3 +42,7 @@ For other users, use `{ role: 'data_entry' }` or `{ role: 'viewer' }`. After set
 - No catch-all allow rule is present. Unlisted collections are denied.
 - The app currently performs hard deletes for some administrator actions. This change restricts those operations to administrators; it does not yet implement recoverable soft deletion.
 - Do not deploy until the app's actual record shapes and the Emulator test suite have been checked against these rules.
+
+## Decision score compatibility
+
+The purchase engine score is a weighted diagnostic value, not a percentage. Depending on the configured weights and price history it may be negative or exceed 100. Firestore validation therefore checks that a stored score is numeric rather than constraining it to a percentage range. Grade/status remain restricted to the supported A-D labels.
