@@ -3324,9 +3324,9 @@ function DatabaseView({ purchases, deletedPurchases = [], enrichedPurchases, use
             <button onClick={exportExcel} className="btn-surface px-4 py-2.5 bg-emerald-50 text-emerald-700 rounded-xl border border-emerald-200 font-semibold flex items-center justify-center gap-2 hover:bg-emerald-100 transition-colors text-sm">
               <Download size={16}/> {t('export')}
             </button>
-            <button onClick={onQuickAdd} className="btn-surface px-4 py-2.5 bg-blue-600 text-white rounded-xl border border-blue-600 font-semibold flex items-center justify-center gap-2 hover:bg-blue-700 transition-colors text-sm">
+            {canWrite && <button onClick={onQuickAdd} className="btn-surface px-4 py-2.5 bg-blue-600 text-white rounded-xl border border-blue-600 font-semibold flex items-center justify-center gap-2 hover:bg-blue-700 transition-colors text-sm">
               <PlusCircle size={16}/> {t('add_purchase')}
-            </button>
+            </button>}
           </div>
         </div>
 
@@ -3529,7 +3529,7 @@ function DatabaseView({ purchases, deletedPurchases = [], enrichedPurchases, use
                       title={t('no_matching_results')}
                       message={t('adjust_filters_or_add')}
                       action={{ label: t('reset_filters'), onClick: clearFilters }}
-                      secondaryAction={{ label: t('add_purchase'), onClick: onQuickAdd }}
+                      secondaryAction={canWrite ? { label: t('add_purchase'), onClick: onQuickAdd } : undefined}
                     />
                   </td>
                 </tr>
