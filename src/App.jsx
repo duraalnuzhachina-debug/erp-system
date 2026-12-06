@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useMemo, useCallback, useRef, useDeferredValue } from 'react';
 import { motion } from 'framer-motion';
 import { 
-  collection, onSnapshot, addDoc, deleteDoc, doc, getDocs, updateDoc 
+  collection, onSnapshot, addDoc, deleteDoc, doc, getDocs, updateDoc, query, orderBy, limit 
 } from 'firebase/firestore';
 import { 
   signInWithEmailAndPassword, onAuthStateChanged, signOut,
@@ -192,6 +192,7 @@ function App() {
   // Firestore Data
   const [purchases, setPurchases] = useState([]);
   const [deletedPurchases, setDeletedPurchases] = useState([]);
+  const [auditLogs, setAuditLogs] = useState([]);
   const [userRole, setUserRole] = useState('none');
   const [items, setItems] = useState([]);
   const [deletedMasterRecords, setDeletedMasterRecords] = useState({ items: [], vendors: [], branches: [] });
@@ -412,11 +413,22 @@ function App() {
         setSyncState(prev => ({ ...prev, vendors: true }));
       }, (err) => onRealtimeError('vendors', err));
 
+      let unA = null;
+      if (userRole === 'admin') {
+        const auditQuery = query(collection(db, 'auditLogs'), orderBy('createdAt', 'desc'), limit(100));
+        unA = onSnapshot(auditQuery, (s) => {
+          setAuditLogs(s.docs.map((d) => ({ ...d.data(), id: d.id })));
+        }, (err) => onRealtimeError('auditLogs', err));
+      } else {
+        setAuditLogs([]);
+      }
+
       return () => {
         unP(); 
         unI(); 
         unB(); 
         unV();
+        if (unA) unA();
         retryTimers.forEach(timer => clearTimeout(timer));
         retryTimers = [];
       };
@@ -424,7 +436,7 @@ function App() {
 
     const unsubscribe = setupListeners();
     return unsubscribe;
-  }, [user, lang]);
+  }, [user, lang, userRole]);
 
   const showMsg = useCallback((message, type = 'success', details = null) => {
     const duration = type === 'error' ? 5000 : type === 'warning' ? 4000 : 3000;
@@ -895,12 +907,12 @@ function App() {
         return <DatabaseView purchases={deferredPurchases} deletedPurchases={deletedPurchases} enrichedPurchases={enrichedPurchases} userRole={userRole} isActive showMsg={showMsg} t={t} lang={lang} settings={engineSettings} onQuickAdd={() => setCurrentView('entry')} />;
       case 'master':
         return userRole === 'admin'
-          ? <MasterDataView items={items} branches={branches} vendors={vendors} deletedRecords={deletedMasterRecords} userRole={userRole} showMsg={showMsg} t={t} lang={lang} engineSettings={engineSettings} setEngineSettings={(s) => { setEngineSettings(s); try { localStorage.setItem('engine_settings', JSON.stringify(s)); } catch (err) { console.warn('Failed to save engine settings:', err.message); } }} />
+          ? <MasterDataView items={items} branches={branches} vendors={vendors} deletedRecords={deletedMasterRecords} auditLogs={auditLogs} userRole={userRole} showMsg={showMsg} t={t} lang={lang} engineSettings={engineSettings} setEngineSettings={(s) => { setEngineSettings(s); try { localStorage.setItem('engine_settings', JSON.stringify(s)); } catch (err) { console.warn('Failed to save engine settings:', err.message); } }} />
           : null;
       default:
         return null;
     }
-  }, [currentView, deferredPurchases, enrichedPurchases, t, lang, engineSettings, sharedTimeFilter, sharedCustomFrom, sharedCustomTo, savedDashboardFilters, purchases, deletedPurchases, deletedMasterRecords, userRole, items, branches, vendors, showMsg]);
+  }, [currentView, deferredPurchases, enrichedPurchases, t, lang, engineSettings, sharedTimeFilter, sharedCustomFrom, sharedCustomTo, savedDashboardFilters, purchases, deletedPurchases, deletedMasterRecords, auditLogs, userRole, items, branches, vendors, showMsg]);
   const todayLabel = new Date().toLocaleDateString(lang === 'ar' ? 'ar-SA' : 'en-US', {
     year: 'numeric',
     month: 'short',
@@ -4604,7 +4616,7 @@ function AnalyticsView({ purchases, enrichedPurchases, isActive = true, t, lang,
 // ==========================================
 // MASTER DATA VIEW
 // ==========================================
-function MasterDataView({ items, branches, vendors, deletedRecords = {}, userRole = 'none', showMsg, t, lang, engineSettings, setEngineSettings }) {
+function MasterDataView({ items, branches, vendors, deletedRecords = {}, auditLogs = [], userRole = 'none', showMsg, t, lang, engineSettings, setEngineSettings }) {
   const ar = lang === 'ar';
   const [tab, setTab] = useState('items');
   const [name, setName] = useState('');
@@ -4778,6 +4790,7 @@ function MasterDataView({ items, branches, vendors, deletedRecords = {}, userRol
           { key: 'items', label: ar ? 'الأصناف' : 'Items' },
           { key: 'vendors', label: ar ? 'الموردين' : 'Vendors' },
           { key: 'branches', label: ar ? 'الفروع' : 'Branches' },
+          { key: 'audit', label: ar ? 'سجل التدقيق' : 'Audit log' },
           { key: 'engine', label: ar ? 'إعدادات التقييم' : 'Engine Settings' },
         ].map((tabItem) => (
           <button
@@ -4789,7 +4802,32 @@ function MasterDataView({ items, branches, vendors, deletedRecords = {}, userRol
           </button>
         ))}
       </div>
-      {tab === 'engine' ? (
+      {tab === 'audit' ? (
+        <section className="space-y-3 p-4 phone:p-6 tablet:p-8">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h3 className="text-lg font-black text-slate-900">{ar ? 'سجل التدقيق الموثوق' : 'Trusted audit log'}</h3>
+              <p className="text-xs text-slate-500">{ar ? 'آخر 100 تغيير حذف واستعادة، منشأة من الخادم وغير قابلة للتعديل من المتصفح.' : 'Latest 100 delete and restore events, written by the server and immutable to browser clients.'}</p>
+            </div>
+            <span className="erp-subtle-chip">{auditLogs.length} {ar ? 'حدث' : 'events'}</span>
+          </div>
+          {auditLogs.length === 0 ? (
+            <p className="rounded-xl border border-slate-200 bg-slate-50 p-5 text-sm text-slate-500">{ar ? 'لا توجد أحداث تدقيق بعد.' : 'No audit events yet.'}</p>
+          ) : auditLogs.map((event) => {
+            const eventDate = event.createdAt?.toDate ? event.createdAt.toDate() : null;
+            const actionLabel = event.action === 'soft_delete' ? (ar ? 'حذف آمن' : 'Soft delete') : (ar ? 'استعادة' : 'Restore');
+            return (
+              <article key={event.id} className="rounded-xl border border-slate-200 bg-white p-3 space-y-1">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <strong className="text-sm text-slate-800">{actionLabel} · {event.entityCollection}/{event.entityId}</strong>
+                  <time className="text-xs text-slate-500">{eventDate ? eventDate.toLocaleString(ar ? 'ar-SA' : 'en-GB') : '—'}</time>
+                </div>
+                <p className="text-xs text-slate-500">{ar ? 'بواسطة' : 'Actor'}: {event.actorEmail || event.actorUid || '—'}</p>
+              </article>
+            );
+          })}
+        </section>
+      ) : tab === 'engine' ? (
         <div className="p-4 phone:p-6 tablet:p-8 laptop:p-12 space-y-6 tablet:space-y-8 max-w-2xl">
           <div>
             <h3 className="text-xl font-black text-slate-800 flex items-center gap-2 mb-1">
