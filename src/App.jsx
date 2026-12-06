@@ -48,7 +48,6 @@ const MotionRef = motion;
 const COMPANY_LOGO = '/brand-logo.png';
 const EMPTY_LIST = Object.freeze([]);
 const DASHBOARD_FILTERS_KEY = 'dashboard_filters_v1';
-const PURCHASES_DELETE_BACKUP_KEY = 'purchases_delete_backup_v1';
 const DESKTOP_SIDEBAR_COLLAPSED_KEY = 'desktop_sidebar_collapsed_v1';
 const isMediumDesktopWidth = (width) => width >= 1024 && width < 1366;
 const allowedEmails = new Set(
@@ -79,18 +78,6 @@ const readDashboardFilters = () => {
     if (!raw) return null;
     const parsed = JSON.parse(raw);
     return parsed && typeof parsed === 'object' ? parsed : null;
-  } catch {
-    return null;
-  }
-};
-
-const readPurchasesDeleteBackup = () => {
-  try {
-    const raw = localStorage.getItem(PURCHASES_DELETE_BACKUP_KEY);
-    if (!raw) return null;
-    const parsed = JSON.parse(raw);
-    if (!parsed || typeof parsed !== 'object' || !Array.isArray(parsed.records) || !parsed.records.length) return null;
-    return parsed;
   } catch {
     return null;
   }
@@ -3058,53 +3045,41 @@ function EntryFormView({ purchases, items, branches, vendors, showMsg, t, lang, 
 // ==========================================
 // 4. شاشة السجل التاريخي (Database)
 // ==========================================
-function DatabaseView({ purchases, enrichedPurchases, isActive = true, showMsg, t, lang, settings, onQuickAdd }) {
+function DatabaseView({ purchases, deletedPurchases = [], enrichedPurchases, userRole = 'none', isActive = true, showMsg, t, lang, settings, onQuickAdd }) {
   const [search, setSearch] = useState('');
   const [fromDate, setFromDate] = useState('');
   const [toDate, setToDate] = useState('');
   const [selectedDeal, setSelectedDeal] = useState(null);
   const [expandedCardId, setExpandedCardId] = useState(null);
   const [showAdvancedFilters, setShowAdvancedFilters] = useState(false);
-  const [deleteBackup, setDeleteBackup] = useState(() => readPurchasesDeleteBackup());
   const [isRestoringDeleted, setIsRestoringDeleted] = useState(false);
+  const [showRecycleBin, setShowRecycleBin] = useState(false);
   const ar = lang === 'ar';
+  const canWrite = userRole === 'admin' || userRole === 'data_entry';
+  const canRestore = userRole === 'admin';
 
-  const persistDeleteBackup = useCallback((payload) => {
+  const handleDeleteRecord = useCallback(async (record) => {
+    if (!canWrite || !record?.id || !confirm(t('delete_confirm'))) return;
     try {
-      if (!payload || !Array.isArray(payload.records) || payload.records.length === 0) {
-        localStorage.removeItem(PURCHASES_DELETE_BACKUP_KEY);
-        setDeleteBackup(null);
-        return true;
-      }
-      localStorage.setItem(PURCHASES_DELETE_BACKUP_KEY, JSON.stringify(payload));
-      setDeleteBackup(payload);
-      return true;
-    } catch {
-      return false;
+      await softDeleteRecord('purchases', record.id);
+      showMsg(ar ? 'تم نقل الفاتورة إلى سلة المحذوفات' : 'Invoice moved to recycle bin', 'success');
+    } catch (error) {
+      showMsg(ar ? 'تعذر حذف الفاتورة بأمان' : 'Could not safely delete invoice', 'error', error?.message || '');
     }
-  }, []);
+  }, [ar, canWrite, showMsg, t]);
 
-  const clearDeleteBackup = useCallback(() => {
+  const handleRestoreRecord = useCallback(async (record) => {
+    if (!canRestore || !record?.id || isRestoringDeleted) return;
+    setIsRestoringDeleted(true);
     try {
-      localStorage.removeItem(PURCHASES_DELETE_BACKUP_KEY);
-    } catch {
-      // Ignore local storage cleanup errors.
+      await restoreRecord('purchases', record.id);
+      showMsg(ar ? 'تمت استعادة الفاتورة' : 'Invoice restored', 'success');
+    } catch (error) {
+      showMsg(ar ? 'تعذرت استعادة الفاتورة' : 'Could not restore invoice', 'error', error?.message || '');
+    } finally {
+      setIsRestoringDeleted(false);
     }
-    setDeleteBackup(null);
-  }, []);
-
-  const deleteBackupLabel = useMemo(() => {
-    if (!deleteBackup?.deletedAt) return '';
-    const parsed = new Date(deleteBackup.deletedAt);
-    if (Number.isNaN(parsed.getTime())) return '';
-    return parsed.toLocaleString(ar ? 'ar-SA' : 'en-GB', {
-      year: 'numeric',
-      month: 'numeric',
-      day: 'numeric',
-      hour: 'numeric',
-      minute: '2-digit',
-    });
-  }, [deleteBackup, ar]);
+  }, [ar, canRestore, isRestoringDeleted, showMsg]);
 
   const cleanVendorLabel = useCallback((vendor) => {
     const raw = String(vendor || '').trim();
@@ -3205,71 +3180,26 @@ function DatabaseView({ purchases, enrichedPurchases, isActive = true, showMsg, 
   };
 
   const deleteAll = async () => {
-    const confirmed = confirm(ar ? '⚠️ تحذير: سيتم حذف جميع السجلات بلا رجعة. هل أنت متأكد؟' : '⚠️ Warning: All records will be permanently deleted. Are you sure?');
+    if (!canWrite) return;
+    const count = purchases.length;
+    if (!count) {
+      showMsg(ar ? 'لا توجد سجلات للحذف' : 'No records to delete', 'warning');
+      return;
+    }
+    const confirmed = confirm(ar
+      ? `سيتم نقل ${count} فاتورة إلى سلة المحذوفات مع تسجيل كل عملية. هل تريد المتابعة؟`
+      : `${count} invoices will be moved to the recycle bin and audited. Continue?`);
     if (!confirmed) return;
     try {
-      const docs = await getDocs(collection(db, 'purchases'));
-      const count = docs.docs.length;
-      if (!count) {
-        showMsg(
-          ar ? 'لا توجد سجلات للحذف' : 'No records to delete',
-          'warning'
-        );
-        return;
+      for (let offset = 0; offset < purchases.length; offset += 10) {
+        const chunk = purchases.slice(offset, offset + 10);
+        await Promise.all(chunk.map((record) => softDeleteRecord('purchases', record.id)));
       }
-      const backupPayload = {
-        deletedAt: new Date().toISOString(),
-        records: docs.docs.map((d) => ({ ...d.data() })),
-      };
-      const backupSaved = persistDeleteBackup(backupPayload);
-      await Promise.all(docs.docs.map(d => deleteDoc(doc(db, 'purchases', d.id))));
-      showMsg(
-        ar ? '✓ تم الحذف' : '✓ Deleted',
-        'success',
-        backupSaved
-          ? (ar ? `${count} سجل تم حذفه ويمكن استرجاع آخر حذف` : `${count} records deleted. Last delete can be restored`)
-          : (ar ? `${count} سجل تم حذفه بنجاح` : `${count} records permanently deleted`)
-      );
-    } catch {
-      showMsg(
-        ar ? '❌ فشل الحذف' : '❌ Delete Failed',
-        'error',
-        ar ? 'تعذر الوصول إلى قاعدة البيانات' : 'Database connection failed'
-      );
+      showMsg(ar ? 'تم نقل الفواتير إلى سلة المحذوفات' : 'Invoices moved to recycle bin', 'success', String(count));
+    } catch (error) {
+      showMsg(ar ? 'تعذر إكمال الحذف الآمن' : 'Safe delete could not be completed', 'error', error?.message || '');
     }
   };
-
-  const restoreDeletedPurchases = useCallback(async () => {
-    if (!deleteBackup?.records?.length || isRestoringDeleted) return;
-
-    const shouldRestore = purchases.length > 0
-      ? confirm(ar ? 'يوجد سجلات حالية. استرجاع النسخة المحذوفة سيضيفها إلى السجل الحالي. هل تريد المتابعة؟' : 'Current records already exist. Restoring will add the deleted snapshot to the existing log. Continue?')
-      : true;
-
-    if (!shouldRestore) return;
-
-    setIsRestoringDeleted(true);
-    try {
-      await Promise.all(
-        deleteBackup.records.map((entry) => addDoc(collection(db, 'purchases'), { ...entry }))
-      );
-      const restoredCount = deleteBackup.records.length;
-      clearDeleteBackup();
-      showMsg(
-        ar ? 'تم استرجاع البيانات' : 'Data restored',
-        'success',
-        ar ? `تمت إعادة ${restoredCount} سجل من آخر حذف` : `${restoredCount} records restored from the last delete`
-      );
-    } catch {
-      showMsg(
-        ar ? 'تعذر استرجاع البيانات' : 'Restore failed',
-        'error',
-        ar ? 'حدثت مشكلة أثناء إعادة السجلات المحذوفة' : 'A problem occurred while restoring deleted records'
-      );
-    } finally {
-      setIsRestoringDeleted(false);
-    }
-  }, [ar, clearDeleteBackup, deleteBackup, isRestoringDeleted, purchases.length, showMsg]);
 
   // Build deal analysis for selected item
   const dealAnalysis = useMemo(() => {
@@ -3417,8 +3347,10 @@ function DatabaseView({ purchases, enrichedPurchases, isActive = true, showMsg, 
             </button>
             <span className="erp-subtle-chip">{`${visibleSummary.total} ${t('results')}`}</span>
             <span className={`erp-subtle-chip ${visibleSummary.highRisk > 0 ? 'status-high' : ''}`}>{`${visibleSummary.highRisk} ${t('high_risk')}`}</span>
-            {deleteBackup?.records?.length > 0 && (
-              <span className="erp-subtle-chip status-watch">{`${t('saved_backup')}: ${deleteBackup.records.length} ${t('records')}${deleteBackupLabel ? ` • ${deleteBackupLabel}` : ''}`}</span>
+            {deletedPurchases.length > 0 && userRole === 'admin' && (
+              <button type="button" onClick={() => setShowRecycleBin((value) => !value)} className="erp-subtle-chip status-watch">
+                {ar ? `سلة المحذوفات: ${deletedPurchases.length}` : `Recycle bin: ${deletedPurchases.length}`}
+              </button>
             )}
           </div>
 
@@ -3438,28 +3370,36 @@ function DatabaseView({ purchases, enrichedPurchases, isActive = true, showMsg, 
                 </button>
               </div>
               <div className="flex flex-wrap items-center gap-3">
-                <button onClick={deleteAll} className="text-xs text-red-600 font-semibold hover:text-red-700 inline-flex items-center gap-1.5">
-                  <Trash2 size={14}/> {t('delete_all')}
-                </button>
-                {deleteBackup?.records?.length > 0 && (
-                  <button
-                    type="button"
-                    onClick={restoreDeletedPurchases}
-                    disabled={isRestoringDeleted}
-                    className="btn-surface inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-blue-200 bg-blue-50 text-blue-700 text-xs font-semibold hover:bg-blue-100 disabled:opacity-60 disabled:cursor-not-allowed"
-                  >
-                    <RotateCcw size={14}/>
-                    {isRestoringDeleted
-                      ? t('restoring')
-                      : t('restore_last_delete')}
-                  </button>
-                )}
+                {canWrite && <button onClick={deleteAll} className="text-xs text-red-600 font-semibold hover:text-red-700 inline-flex items-center gap-1.5">
+                  <Trash2 size={14}/> {ar ? 'نقل الكل إلى سلة المحذوفات' : 'Move all to recycle bin'}
+                </button>}
+
               </div>
             </div>
           )}
         </div>
 
-        <div className="md:hidden flex-1 overflow-auto no-scrollbar p-2.5 space-y-3 bg-slate-50/40">
+        {showRecycleBin && canRestore && (
+        <section className="elevated-card p-4 space-y-3">
+          <div className="flex items-center justify-between gap-2">
+            <h3 className="font-black text-slate-900">{ar ? 'سلة المحذوفات' : 'Recycle bin'}</h3>
+            <span className="text-xs text-slate-500">{deletedPurchases.length}</span>
+          </div>
+          {deletedPurchases.map((record) => (
+            <div key={record.id} className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200 p-3">
+              <div className="min-w-0">
+                <p className="font-bold text-slate-800">{record.name || record.code}</p>
+                <p className="text-xs text-slate-500">{record.vendor || '—'} · {record.date || '—'}</p>
+              </div>
+              <button type="button" disabled={isRestoringDeleted} onClick={() => handleRestoreRecord(record)} className="btn-surface rounded-lg border border-blue-200 bg-blue-50 px-3 py-2 text-xs font-bold text-blue-700 disabled:opacity-50">
+                {ar ? 'استعادة' : 'Restore'}
+              </button>
+            </div>
+          ))}
+        </section>
+      )}
+
+      <div className="md:hidden flex-1 overflow-auto no-scrollbar p-2.5 space-y-3 bg-slate-50/40">
           {filtered.map(p => {
             const gs = getGradeStyle(p.grade);
             const dec = ar
@@ -3523,9 +3463,9 @@ function DatabaseView({ purchases, enrichedPurchases, isActive = true, showMsg, 
                       <p className="font-black text-slate-400 uppercase text-[10px] mb-1">{t('recommendation')}</p>
                       <p className="font-semibold text-slate-600 break-words">{ar ? (p.recommendationAr || '—') : (p.recommendationEn || '—')}</p>
                     </div>
-                    <button onClick={() => { if (confirm(t('delete_confirm'))) deleteDoc(doc(db, 'purchases', p.id)); }} className="w-full mt-1 px-3 py-2 rounded-md bg-red-50 text-red-700 border border-red-100 font-semibold text-sm flex items-center justify-center gap-2">
+                    {canWrite && <button onClick={() => handleDeleteRecord(p)} className="w-full mt-1 px-3 py-2 rounded-md bg-red-50 text-red-700 border border-red-100 font-semibold text-sm flex items-center justify-center gap-2">
                       <Trash2 size={16}/> {t('delete')}
-                    </button>
+                    </button>}
                   </div>
                 )}
               </div>
@@ -3606,7 +3546,7 @@ function DatabaseView({ purchases, enrichedPurchases, isActive = true, showMsg, 
                     <td className="p-4">
                       <div className="flex items-center gap-2 justify-center">
                         <button onClick={() => setSelectedDeal(p)} className="text-blue-200 hover:text-blue-600 transition-all" title={t('analyze_deal')}><Search size={16}/></button>
-                        <button onClick={() => { if (confirm(t('delete_confirm'))) deleteDoc(doc(db, 'purchases', p.id)); }} className="text-red-200 hover:text-red-500 transition-all"><Trash2 size={16}/></button>
+                        {canWrite && <button onClick={() => handleDeleteRecord(p)} className="text-red-200 hover:text-red-500 transition-all" title={t('delete')}><Trash2 size={16}/></button>}
                       </div>
                     </td>
                   </tr>
