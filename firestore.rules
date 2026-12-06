@@ -65,7 +65,7 @@ service cloud.firestore {
     }
 
     function clientCannotChangeLifecycleFields() {
-      return request.resource.data.diff(resource.data).affectedKeys().hasNone([
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny([
         'isDeleted', 'deletedAt', 'deletedBy', 'restoredAt', 'restoredBy'
       ]);
     }
