@@ -1,6 +1,7 @@
 const { onCall, HttpsError } = require('firebase-functions/v2/https');
 const { initializeApp, getApps } = require('firebase-admin/app');
 const { getFirestore, Timestamp } = require('firebase-admin/firestore');
+const { getAuth } = require('firebase-admin/auth');
 
 if (getApps().length === 0) initializeApp();
 const db = getFirestore();
@@ -125,4 +126,42 @@ exports.restoreRecord = onCall(async (request) => {
   });
 
   return { ok: true, collectionName, recordId };
+});
+
+exports.setUserRole = onCall(async (request) => {
+  const actor = requireIdentity(request);
+  requireAdmin(actor);
+  const targetUid = request.data?.userId;
+  const nextRole = request.data?.role;
+  if (typeof targetUid !== 'string' || !targetUid.trim() || targetUid.length > 128) {
+    throw new HttpsError('invalid-argument', 'A valid Firebase Auth user ID is required.');
+  }
+  if (!['admin', 'data_entry', 'viewer'].includes(nextRole)) {
+    throw new HttpsError('invalid-argument', 'Role must be admin, data_entry, or viewer.');
+  }
+  if (targetUid === actor.uid && nextRole !== 'admin') {
+    throw new HttpsError('failed-precondition', 'You cannot remove your own administrator role.');
+  }
+
+  const auth = getAuth();
+  const targetUser = await auth.getUser(targetUid);
+  const previousRole = targetUser.customClaims?.role || null;
+  await auth.setCustomUserClaims(targetUid, {
+    ...(targetUser.customClaims || {}),
+    role: nextRole,
+  });
+
+  await db.collection('auditLogs').add({
+    schemaVersion: 1,
+    entityCollection: 'firebaseAuth',
+    entityId: targetUid,
+    action: 'role_change',
+    actorUid: actor.uid,
+    actorEmail: actor.token?.email || null,
+    createdAt: Timestamp.now(),
+    before: { role: previousRole },
+    after: { role: nextRole },
+  });
+
+  return { ok: true, userId: targetUid, role: nextRole };
 });
