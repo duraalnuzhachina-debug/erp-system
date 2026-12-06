@@ -1,24 +1,80 @@
-# React + Vite
+# ERP Procurement & Purchase Analysis
 
-This template provides a minimal setup to get React working in Vite with HMR and some ESLint rules.
+A bilingual (Arabic/English), RTL-aware procurement management application built with React, Vite, and Firebase.
 
-Currently, two official plugins are available:
+The application supports:
+- Purchase entry and purchase-history review.
+- Item, vendor, and branch master data.
+- Purchase-price analysis, decision scoring, and root-cause insights.
+- Dashboard analytics, date filters, charts, and CSV export.
+- Firebase Authentication and Cloud Firestore realtime synchronization.
+- Progressive Web App assets and install metadata.
 
-- [@vitejs/plugin-react](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react) uses [Oxc](https://oxc.rs)
-- [@vitejs/plugin-react-swc](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react-swc) uses [SWC](https://swc.rs/)
+## Requirements
 
-## React Compiler
+- Node.js 20
+- npm
+- A Firebase project with Authentication and Cloud Firestore enabled
 
-The React Compiler is not enabled on this template because of its impact on dev & build performances. To add it, see [this documentation](https://react.dev/learn/react-compiler/installation).
+## Local development
 
-## Expanding the ESLint configuration
+1. Clone the repository and install dependencies:
 
-If you are developing a production application, we recommend using TypeScript with type-aware lint rules enabled. Check out the [TS template](https://github.com/vitejs/vite/tree/main/packages/create-vite/template-react-ts) for information on how to integrate TypeScript and [`typescript-eslint`](https://typescript-eslint.io) in your project.
+   ```bash
+   npm ci --legacy-peer-deps
+   ```
 
-## Firebase Auto Deploy
+2. Copy `.env.example` to `.env.local` and fill in the Firebase web-app configuration:
 
-This repository includes a GitHub Actions workflow at `.github/workflows/deploy-live.yml`.
+   ```bash
+   cp .env.example .env.local
+   ```
 
-To enable automatic deploys to Firebase Hosting on every push to `main`, add a repository secret named `FIREBASE_SERVICE_ACCOUNT` whose value is the full JSON of a Firebase service account key with Hosting deploy access to the `purchase-system-ed13e` project.
+3. Start the development server:
 
-After the secret is added, every `git push` to `main` will run `npm ci`, `npm run build`, and deploy the `live` Hosting target.
+   ```bash
+   npm run dev
+   ```
+
+## Available scripts
+
+| Command | Purpose |
+| --- | --- |
+| `npm run dev` | Start the Vite development server |
+| `npm run build` | Create the production bundle in `dist/` |
+| `npm run preview` | Preview the production build locally |
+| `npm test` | Run Vitest unit tests |
+| `npm run lint` | Run ESLint and Stylelint |
+
+## Firebase configuration and security
+
+The browser app reads its Firebase web configuration from the `VITE_FIREBASE_*` variables documented in `.env.example`. These are client configuration values, not server credentials.
+
+Access control must be enforced by Firestore Security Rules, not by hiding UI controls or relying on `VITE_ALLOWED_EMAILS`. Review [docs/FIRESTORE_SECURITY.md](docs/FIRESTORE_SECURITY.md) and provision Firebase Authentication custom claims only from a trusted Admin SDK environment.
+
+**Do not deploy Firestore rules until the role migration has been tested against representative existing records in the Firebase Emulator.** Never commit service-account JSON files or production secrets.
+
+## Continuous integration
+
+Pull requests targeting `main` and pushes to `main` run the same quality gates:
+- Unit tests
+- ESLint and Stylelint
+- Production build
+
+The live Hosting deployment remains a separate workflow and is not triggered by pull requests.
+
+## Project structure
+
+- `src/App.jsx` — application shell and current feature composition
+- `src/components/` — reusable UI components
+- `src/contexts/` — shared React contexts
+- `src/utils/decisionEngine.js` — purchase scoring and analysis functions
+- `src/utils/translations.js` — Arabic and English interface strings
+- `firestore.rules` — Firestore authorization rules
+- `.github/workflows/` — CI and deployment workflows
+
+## Operational notes
+
+- Test with non-production Firebase credentials before changing security rules.
+- Keep a rollback copy of deployed Firestore rules.
+- Verify Arabic RTL layout, English LTR layout, and responsive behavior on desktop and mobile before release.
