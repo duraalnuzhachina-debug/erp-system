@@ -145,23 +145,30 @@ exports.setUserRole = onCall(async (request) => {
 
   const auth = getAuth();
   const targetUser = await auth.getUser(targetUid);
-  const previousRole = targetUser.customClaims?.role || null;
+  const previousClaims = targetUser.customClaims || {};
+  const previousRole = previousClaims.role || null;
   await auth.setCustomUserClaims(targetUid, {
-    ...(targetUser.customClaims || {}),
+    ...previousClaims,
     role: nextRole,
   });
 
-  await db.collection('auditLogs').add({
-    schemaVersion: 1,
-    entityCollection: 'firebaseAuth',
-    entityId: targetUid,
-    action: 'role_change',
-    actorUid: actor.uid,
-    actorEmail: actor.token?.email || null,
-    createdAt: Timestamp.now(),
-    before: { role: previousRole },
-    after: { role: nextRole },
-  });
+  try {
+    await db.collection('auditLogs').add({
+      schemaVersion: 1,
+      entityCollection: 'firebaseAuth',
+      entityId: targetUid,
+      action: 'role_change',
+      actorUid: actor.uid,
+      actorEmail: actor.token?.email || null,
+      createdAt: Timestamp.now(),
+      before: { role: previousRole },
+      after: { role: nextRole },
+    });
+  } catch (error) {
+    // Avoid leaving an unaudited role update when the audit write fails.
+    await auth.setCustomUserClaims(targetUid, previousClaims);
+    throw new HttpsError('internal', 'Role update was rolled back because its audit event could not be saved.');
+  }
 
   return { ok: true, userId: targetUid, role: nextRole };
 });
