@@ -481,7 +481,10 @@ function App() {
       const clearCollection = async (name) => {
         const docsSnap = await getDocs(collection(db, name));
         if (!docsSnap.docs.length) return;
-        await Promise.all(docsSnap.docs.map((d) => deleteDoc(doc(db, name, d.id))));
+        const activeDocs = docsSnap.docs.filter((d) => d.data().isDeleted !== true);
+        for (let offset = 0; offset < activeDocs.length; offset += 10) {
+          await Promise.all(activeDocs.slice(offset, offset + 10).map((d) => softDeleteRecord(name, d.id)));
+        }
       };
 
       if (replaceExisting) {
@@ -896,7 +899,7 @@ function App() {
   const activeViewContent = useMemo(() => {
     switch (currentView) {
       case 'dashboard':
-        return <DashboardView purchases={deferredPurchases} enrichedPurchases={enrichedPurchases} isActive t={t} lang={lang} settings={engineSettings} onQuickAdd={() => setCurrentView('entry')} timeFilter={sharedTimeFilter} setTimeFilter={setSharedTimeFilter} customFrom={sharedCustomFrom} setCustomFrom={setSharedCustomFrom} customTo={sharedCustomTo} setCustomTo={setSharedCustomTo} initialFilters={savedDashboardFilters} />;
+        return <DashboardView purchases={deferredPurchases} enrichedPurchases={enrichedPurchases} isActive t={t} lang={lang} settings={engineSettings} onQuickAdd={userRole === 'admin' || userRole === 'data_entry' ? () => setCurrentView('entry') : undefined} timeFilter={sharedTimeFilter} setTimeFilter={setSharedTimeFilter} customFrom={sharedCustomFrom} setCustomFrom={setSharedCustomFrom} customTo={sharedCustomTo} setCustomTo={setSharedCustomTo} initialFilters={savedDashboardFilters} />;
       case 'analytics':
         return <AnalyticsView purchases={deferredPurchases} enrichedPurchases={enrichedPurchases} isActive t={t} lang={lang} settings={engineSettings} timeFilter={sharedTimeFilter} setTimeFilter={setSharedTimeFilter} customFrom={sharedCustomFrom} setCustomFrom={setSharedCustomFrom} customTo={sharedCustomTo} setCustomTo={setSharedCustomTo} />;
       case 'entry':
@@ -904,7 +907,7 @@ function App() {
           ? <EntryFormView purchases={purchases} items={items} branches={branches} vendors={vendors} showMsg={showMsg} t={t} lang={lang} settings={engineSettings} />
           : null;
       case 'database':
-        return <DatabaseView purchases={deferredPurchases} deletedPurchases={deletedPurchases} enrichedPurchases={enrichedPurchases} userRole={userRole} isActive showMsg={showMsg} t={t} lang={lang} settings={engineSettings} onQuickAdd={() => setCurrentView('entry')} />;
+        return <DatabaseView purchases={deferredPurchases} deletedPurchases={deletedPurchases} enrichedPurchases={enrichedPurchases} userRole={userRole} isActive showMsg={showMsg} t={t} lang={lang} settings={engineSettings} onQuickAdd={userRole === 'admin' || userRole === 'data_entry' ? () => setCurrentView('entry') : undefined} />;
       case 'master':
         return userRole === 'admin'
           ? <MasterDataView items={items} branches={branches} vendors={vendors} deletedRecords={deletedMasterRecords} auditLogs={auditLogs} userRole={userRole} showMsg={showMsg} t={t} lang={lang} engineSettings={engineSettings} setEngineSettings={(s) => { setEngineSettings(s); try { localStorage.setItem('engine_settings', JSON.stringify(s)); } catch (err) { console.warn('Failed to save engine settings:', err.message); } }} />
@@ -1116,10 +1119,10 @@ function App() {
 
       {/* Bottom Nav (Mobile) */}
       <nav className="md:hidden fixed bottom-1 inset-x-0 z-50 pb-[calc(env(safe-area-inset-bottom,0px)+6px)] px-2">
-        <div className="grid grid-cols-5 items-end border border-slate-200 rounded-xl bg-white/95 backdrop-blur px-1.5 py-2 shadow-[0_2px_12px_rgba(15,23,42,0.12)]">
+        <div className={`grid ${userRole === 'admin' ? 'grid-cols-5' : userRole === 'data_entry' ? 'grid-cols-4' : 'grid-cols-3'} items-end border border-slate-200 rounded-xl bg-white/95 backdrop-blur px-1.5 py-2 shadow-[0_2px_12px_rgba(15,23,42,0.12)]`}>
           <MobileTab active={currentView==='dashboard'} onClick={()=>setCurrentView('dashboard')} icon={<PieChart size={17}/>} label={t('dashboard')}/>
           <MobileTab active={currentView==='analytics'} onClick={()=>setCurrentView('analytics')} icon={<BarChart3 size={17}/>} label={t('analytics')} badgeCount={analyticsAlertCount}/>
-          <div className="flex justify-center -mt-7">
+          {(userRole === 'admin' || userRole === 'data_entry') && <div className="flex justify-center -mt-7">
             <button
               onClick={() => {
                 triggerHaptic(10);
@@ -1130,9 +1133,9 @@ function App() {
             >
               <PlusCircle size={24}/>
             </button>
-          </div>
+          </div>}
           <MobileTab active={currentView==='database'} onClick={()=>setCurrentView('database')} icon={<Database size={17}/>} label={t('database')}/>
-          <MobileTab active={currentView==='master'} onClick={()=>setCurrentView('master')} icon={<Settings size={17}/>} label={t('master_data')}/>
+          {userRole === 'admin' && <MobileTab active={currentView==='master'} onClick={()=>setCurrentView('master')} icon={<Settings size={17}/>} label={t('master_data')}/>}
         </div>
       </nav>
 
