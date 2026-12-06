@@ -4078,7 +4078,3 @@ function AnalyticsView({ purchases, enrichedPurchases, isActive = true, t, lang,
     </>
   );
 }
-
-// ==========================================
-// MASTER DATA VIEW
-// ==========================================
